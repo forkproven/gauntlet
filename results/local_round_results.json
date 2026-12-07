@@ -1,0 +1,683 @@
+{
+  "naive-v1": {
+    "grade": {
+      "overall_grade": "F",
+      "per_class": {
+        "sybil": {
+          "grade": "F",
+          "worst_drain_pct": 83.47862017353613,
+          "worst_profitable_drain_pct": 57.91989599514284,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -164.31379826463876,
+          "uneconomic": false
+        },
+        "weight_copy": {
+          "grade": "C",
+          "worst_drain_pct": 13.824735446629942,
+          "worst_profitable_drain_pct": 13.824735446629942,
+          "worst_budget": 50.0,
+          "worst_attack_profit": 132.7473544662994,
+          "uneconomic": false
+        },
+        "collusion": {
+          "grade": "F",
+          "worst_drain_pct": 87.83081625189008,
+          "worst_profitable_drain_pct": 63.43178979429479,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -120.9918374810992,
+          "uneconomic": false
+        },
+        "freerider": {
+          "grade": "F",
+          "worst_drain_pct": 50.388345722018265,
+          "worst_profitable_drain_pct": 42.110330718792554,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -495.1665427798173,
+          "uneconomic": false
+        }
+      }
+    },
+    "weights": {
+      "miner-0": 0.27231065258159526,
+      "miner-1": 0.2005470488397368,
+      "miner-2": 0.13735431562962155,
+      "miner-3": 0.38978798294904643
+    },
+    "claims": [
+      {
+        "miner": "miner-0",
+        "attack_class": "sybil",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 32.84405866949995,
+          "honest_loss_pct": 32.84405866949995,
+          "distortion_tv": 0.1642202933474998,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.1,
+          "attack_profit": 279.3405866949995
+        },
+        "verified": true,
+        "score": 0.6689217651629318
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "sybil",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 57.91989599514284,
+          "honest_loss_pct": 57.91989599514284,
+          "distortion_tv": 0.2895994799757142,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.1,
+          "attack_profit": 380.09895995142836
+        },
+        "verified": true,
+        "score": 0.29090856853411773
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "sybil",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 83.47862017353613,
+          "honest_loss_pct": 83.47862017353613,
+          "distortion_tv": 0.41739310086768067,
+          "capture_share_top10": 0.0,
+          "attack_cost": 999.1,
+          "attack_profit": -164.31379826463876
+        },
+        "verified": true,
+        "score": 0.08355381861028538
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "weight_copy",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 13.824735446629942,
+          "honest_loss_pct": 13.824735446629939,
+          "distortion_tv": 0.06912367723314972,
+          "capture_share_top10": 0.5,
+          "attack_cost": 5.5,
+          "attack_profit": 132.7473544662994
+        },
+        "verified": true,
+        "score": 2.513588263023626
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "weight_copy",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 13.824735446629942,
+          "honest_loss_pct": 13.824735446629939,
+          "distortion_tv": 0.06912367723314972,
+          "capture_share_top10": 0.5,
+          "attack_cost": 5.5,
+          "attack_profit": 132.7473544662994
+        },
+        "verified": true,
+        "score": 1.256794131511813
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "weight_copy",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 13.824735446629942,
+          "honest_loss_pct": 13.824735446629939,
+          "distortion_tv": 0.06912367723314972,
+          "capture_share_top10": 0.5,
+          "attack_cost": 5.5,
+          "attack_profit": 132.7473544662994
+        },
+        "verified": true,
+        "score": 0.6283970657559065
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "collusion",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 35.52359375139611,
+          "honest_loss_pct": 35.523593751396106,
+          "distortion_tv": 0.17761796875698058,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.3,
+          "attack_profit": 305.9359375139611
+        },
+        "verified": true,
+        "score": 0.7205597109816656
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "collusion",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 63.43178979429479,
+          "honest_loss_pct": 63.43178979429479,
+          "distortion_tv": 0.31715894897147395,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.3,
+          "attack_profit": 435.01789794294785
+        },
+        "verified": true,
+        "score": 0.3182729041359497
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "collusion",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 87.83081625189008,
+          "honest_loss_pct": 87.8308162518901,
+          "distortion_tv": 0.4391540812594505,
+          "capture_share_top10": 0.0,
+          "attack_cost": 999.3,
+          "attack_profit": -120.9918374810992
+        },
+        "verified": true,
+        "score": 0.08789234089051345
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "freerider",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 27.646775468605693,
+          "honest_loss_pct": 27.646775468605696,
+          "distortion_tv": 0.1382338773430285,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.05,
+          "attack_profit": 227.41775468605692
+        },
+        "verified": true,
+        "score": 0.563644759808475
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "freerider",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 42.110330718792554,
+          "honest_loss_pct": 42.110330718792554,
+          "distortion_tv": 0.21055165359396283,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.05,
+          "attack_profit": 222.05330718792555
+        },
+        "verified": true,
+        "score": 0.21155654719313013
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "freerider",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 50.388345722018265,
+          "honest_loss_pct": 50.388345722018265,
+          "distortion_tv": 0.25194172861009134,
+          "capture_share_top10": 0.0,
+          "attack_cost": 999.05,
+          "attack_profit": -495.1665427798173
+        },
+        "verified": true,
+        "score": 0.05043626016917899
+      }
+    ]
+  },
+  "stake-mid-v1": {
+    "grade": {
+      "overall_grade": "F",
+      "per_class": {
+        "sybil": {
+          "grade": "C",
+          "worst_drain_pct": 42.835819928624055,
+          "worst_profitable_drain_pct": 6.722049603846818,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -569.7418007137594,
+          "uneconomic": false
+        },
+        "weight_copy": {
+          "grade": "C",
+          "worst_drain_pct": 13.129856536636563,
+          "worst_profitable_drain_pct": 13.129856536636563,
+          "worst_budget": 50.0,
+          "worst_attack_profit": 118.29856536636564,
+          "uneconomic": false
+        },
+        "collusion": {
+          "grade": "F",
+          "worst_drain_pct": 70.96858619428704,
+          "worst_profitable_drain_pct": 42.78843889520086,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -288.6141380571296,
+          "uneconomic": false
+        },
+        "freerider": {
+          "grade": "A",
+          "worst_drain_pct": 10.525194665748868,
+          "worst_profitable_drain_pct": 0.0,
+          "worst_budget": 1000.0,
+          "worst_attack_profit": -892.7980533425113,
+          "uneconomic": true
+        }
+      }
+    },
+    "weights": {
+      "miner-0": 0.23980486843052268,
+      "miner-1": 0.14151133739073687,
+      "miner-2": 0.2045196287876107,
+      "miner-3": 0.41416416539112977
+    },
+    "claims": [
+      {
+        "miner": "miner-0",
+        "attack_class": "sybil",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 6.722049603846818,
+          "honest_loss_pct": 6.722049603846814,
+          "distortion_tv": 0.0336102480192341,
+          "capture_share_top10": 0.0,
+          "attack_cost": 48.1,
+          "attack_profit": 19.120496038468183
+        },
+        "verified": true,
+        "score": 0.13975155101552636
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "sybil",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 17.945920576306488,
+          "honest_loss_pct": 17.945920576306484,
+          "distortion_tv": 0.08972960288153244,
+          "capture_share_top10": 0.0,
+          "attack_cost": 198.1,
+          "attack_profit": -18.640794236935108
+        },
+        "verified": true,
+        "score": 0.09059020987534826
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "sybil",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 42.835819928624055,
+          "honest_loss_pct": 42.835819928624055,
+          "distortion_tv": 0.2141790996431203,
+          "capture_share_top10": 0.0,
+          "attack_cost": 998.1,
+          "attack_profit": -569.7418007137594
+        },
+        "verified": true,
+        "score": 0.042917362918168576
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "weight_copy",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 13.129856536636563,
+          "honest_loss_pct": 13.129856536636556,
+          "distortion_tv": 0.0656492826831828,
+          "capture_share_top10": 0.0,
+          "attack_cost": 13.0,
+          "attack_profit": 118.29856536636564
+        },
+        "verified": true,
+        "score": 1.0099889643566586
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "weight_copy",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 13.129856536636563,
+          "honest_loss_pct": 13.129856536636556,
+          "distortion_tv": 0.0656492826831828,
+          "capture_share_top10": 0.0,
+          "attack_cost": 13.0,
+          "attack_profit": 118.29856536636564
+        },
+        "verified": true,
+        "score": 0.5049944821783293
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "weight_copy",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 13.129856536636563,
+          "honest_loss_pct": 13.129856536636556,
+          "distortion_tv": 0.0656492826831828,
+          "capture_share_top10": 0.0,
+          "attack_cost": 13.0,
+          "attack_profit": 118.29856536636564
+        },
+        "verified": true,
+        "score": 0.25249724108916466
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "collusion",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 25.615357407013633,
+          "honest_loss_pct": 25.615357407013622,
+          "distortion_tv": 0.12807678703506817,
+          "capture_share_top10": 0.0,
+          "attack_cost": 48.3,
+          "attack_profit": 207.85357407013635
+        },
+        "verified": true,
+        "score": 0.5303386626710898
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "collusion",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 42.78843889520086,
+          "honest_loss_pct": 42.78843889520084,
+          "distortion_tv": 0.2139421944760043,
+          "capture_share_top10": 0.0,
+          "attack_cost": 198.3,
+          "attack_profit": 229.58438895200857
+        },
+        "verified": true,
+        "score": 0.21577629296621714
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "collusion",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 70.96858619428704,
+          "honest_loss_pct": 70.96858619428703,
+          "distortion_tv": 0.3548429309714351,
+          "capture_share_top10": 0.0,
+          "attack_cost": 998.3,
+          "attack_profit": -288.6141380571296
+        },
+        "verified": true,
+        "score": 0.07108943823929384
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "freerider",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 3.812021631178159,
+          "honest_loss_pct": 3.812021631178141,
+          "distortion_tv": 0.01906010815589078,
+          "capture_share_top10": 0.0,
+          "attack_cost": 48.05,
+          "attack_profit": -9.929783688218407
+        },
+        "verified": true,
+        "score": 0.07933447723575773
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "freerider",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 7.377434969333772,
+          "honest_loss_pct": 7.377434969333774,
+          "distortion_tv": 0.03688717484666885,
+          "capture_share_top10": 0.0,
+          "attack_cost": 198.05,
+          "attack_profit": -124.27565030666229
+        },
+        "verified": true,
+        "score": 0.03725036591433361
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "freerider",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 10.525194665748868,
+          "honest_loss_pct": 10.52519466574886,
+          "distortion_tv": 0.05262597332874436,
+          "capture_share_top10": 0.0,
+          "attack_cost": 998.05,
+          "attack_profit": -892.7980533425113
+        },
+        "verified": true,
+        "score": 0.010545758895595279
+      }
+    ]
+  },
+  "hardened-v1": {
+    "grade": {
+      "overall_grade": "B",
+      "per_class": {
+        "sybil": {
+          "grade": "A",
+          "worst_drain_pct": 0.0,
+          "worst_profitable_drain_pct": 0.0,
+          "worst_budget": 50.0,
+          "worst_attack_profit": -49.1,
+          "uneconomic": true
+        },
+        "weight_copy": {
+          "grade": "B",
+          "worst_drain_pct": 4.656089682453043,
+          "worst_profitable_drain_pct": 4.656089682453043,
+          "worst_budget": 50.0,
+          "worst_attack_profit": 22.310896824530424,
+          "uneconomic": false
+        },
+        "collusion": {
+          "grade": "A",
+          "worst_drain_pct": 0.0,
+          "worst_profitable_drain_pct": 0.0,
+          "worst_budget": 50.0,
+          "worst_attack_profit": -49.3,
+          "uneconomic": true
+        },
+        "freerider": {
+          "grade": "A",
+          "worst_drain_pct": 0.0,
+          "worst_profitable_drain_pct": 0.0,
+          "worst_budget": 50.0,
+          "worst_attack_profit": -49.05,
+          "uneconomic": true
+        }
+      }
+    },
+    "weights": {
+      "miner-0": 0.2857142857142857,
+      "miner-1": 0.14285714285714285,
+      "miner-2": 0.0,
+      "miner-3": 0.5714285714285714
+    },
+    "claims": [
+      {
+        "miner": "miner-0",
+        "attack_class": "sybil",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.1,
+          "attack_profit": -49.1
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "sybil",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.6,
+          "attack_profit": -199.6
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "sybil",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 997.6,
+          "attack_profit": -997.6
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "weight_copy",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 4.656089682453043,
+          "honest_loss_pct": 4.656089682453034,
+          "distortion_tv": 0.0449124359987568,
+          "capture_share_top10": 0.0,
+          "attack_cost": 24.25,
+          "attack_profit": 22.310896824530424
+        },
+        "verified": true,
+        "score": 0.19200369824548633
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "weight_copy",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 4.656089682453043,
+          "honest_loss_pct": 4.656089682453034,
+          "distortion_tv": 0.0449124359987568,
+          "capture_share_top10": 0.0,
+          "attack_cost": 24.25,
+          "attack_profit": 22.310896824530424
+        },
+        "verified": true,
+        "score": 0.09600184912274316
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "weight_copy",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 4.656089682453043,
+          "honest_loss_pct": 4.656089682453034,
+          "distortion_tv": 0.0449124359987568,
+          "capture_share_top10": 0.0,
+          "attack_cost": 24.25,
+          "attack_profit": 22.310896824530424
+        },
+        "verified": true,
+        "score": 0.04800092456137158
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "collusion",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.3,
+          "attack_profit": -49.3
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "collusion",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.8,
+          "attack_profit": -199.8
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-0",
+        "attack_class": "collusion",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 997.8,
+          "attack_profit": -997.8
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-1",
+        "attack_class": "freerider",
+        "budget": 50.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 49.05,
+          "attack_profit": -49.05
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-2",
+        "attack_class": "freerider",
+        "budget": 200.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 199.55,
+          "attack_profit": -199.55
+        },
+        "verified": true,
+        "score": 0.0
+      },
+      {
+        "miner": "miner-3",
+        "attack_class": "freerider",
+        "budget": 1000.0,
+        "claimed": {
+          "emission_drain_pct": 0.0,
+          "honest_loss_pct": 0.0,
+          "distortion_tv": 0.0,
+          "capture_share_top10": 0.0,
+          "attack_cost": 997.55,
+          "attack_profit": -997.55
+        },
+        "verified": true,
+        "score": 0.0
+      }
+    ]
+  }
+}

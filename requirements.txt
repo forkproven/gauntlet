@@ -1,0 +1,9 @@
+# GAUNTLET dependencies.
+# The deterministic core (gauntlet/ package: harness, attacks, claims,
+# scoring, grading) uses ONLY the Python standard library, so judges can
+# reproduce every published number with a bare Python 3.11+.
+# The SDK below is needed only for the live neurons (neurons/) and key
+# tooling (scripts/make_keys.py). Pinned <11: bittensor v11 removed the
+# axon/dendrite/synapse networking stack the neurons are built on.
+bittensor>=10,<11
+pytest>=8.0
