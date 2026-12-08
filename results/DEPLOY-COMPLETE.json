@@ -1,0 +1,37 @@
+{
+  "subnet": {
+    "netuid": 688,
+    "network": "test",
+    "created_block": 8611008,
+    "created_wib": "2026-12-08 03:11 WIB",
+    "owner_coldkey": "5CGAX6nm8KyFs93djx1R8cYQ3uEMoHDHzKG9Cda53bQZgBQt",
+    "total_subnets_at_creation": 689
+  },
+  "hotkeys": {
+    "owner": {"ss58": "5FKzTnL6zhgNgQuVDEWQsCmcBKg2hhYHeqRkSxyw2pFjRaRs", "uid": 0},
+    "miner1": {"ss58": "5CtfAVnjzfmSXBKb3zzkBbbsB2vWGbkL4829S8Fu3YYg2cZh", "uid": 1, "registered_block": 8611032, "cost_tao": 0.959610221},
+    "validator1": {"ss58": "5FxWaJ4MLdRPG1zmqVJ8EYzQzeof7rgz8EZ3vPsF9hMVjzno", "uid": 2, "registered_wib": "2026-12-08 09:56 WIB", "cost_tao": 0.0271624}
+  },
+  "live_loop": {
+    "evidence_dirs": ["results/live_round_1796702430", "results/live_round_1796710449", "results/live_round_1796715058"],
+    "claims_verified_per_round": "12/12",
+    "first_set_weights_commit_block": 8613348
+  },
+  "weights": {
+    "commit": {"method": "commit_weights v1 (owner hotkey)", "epoch": 13, "block": 8615398, "wib": "2026-12-08 17:40 WIB", "uids": [1], "weights": [65535]},
+    "reveal": {"method": "reveal_weights v1 (owner hotkey)", "epoch": 14, "block": 8615800, "wib": "2026-12-08 19:10 WIB", "result": "(True, 'Success')"},
+    "storage": "Weights[688] = [(0, [(1, 65535)])] — 11 independent confirmations, latest block 8616917",
+    "effectiveness_runtime_api_block": 8616920,
+    "incentives": [0, 65535, 0],
+    "consensus": [0, 65535, 0],
+    "dividends": [65535, 0, 0],
+    "metagraph_W_display": "[] — explained: this testnet runtime's get_subnet_state returns no weights/bonds keys, so SDK metagraph cannot populate W; display gap, not a chain failure"
+  },
+  "balances": {
+    "coldkey_final_tao": 0.010664127,
+    "coldkey_final_block": 8616913,
+    "coldkey_final_wib": "2026-12-08 22:55 WIB"
+  },
+  "verified_wib": "2026-12-08 22:55 WIB",
+  "verdict": "DEPLOY TERVERIFIKASI PENUH — subnet 688 + kedua hotkey + loop live + set weights (storage + consensus outputs)"
+}

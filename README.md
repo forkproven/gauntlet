@@ -4,7 +4,7 @@
 
 - **Event:** Bittensor Global Hackathon (HackQuest), Track 1 — Build a Subnet
 - **Repository:** https://github.com/forkproven/gauntlet
-- **Network:** Bittensor **testnet** (deployment in progress — see `CHECKLIST-SUBMIT.md` for live status and the Testnet NetUID once registered)
+- **Network:** Bittensor **testnet — LIVE: NetUID 688** (subnet created 8 Dec 2026 03:11 WIB, block 8,611,008; miner1 UID 1, validator1 UID 2; weights set and effective on-chain — see `CHECKLIST-SUBMIT.md`)
 
 ## Why this has to be a subnet
 
@@ -79,6 +79,8 @@ btcli subnet register --network test --netuid <NETUID> --wallet.name gauntlet --
 From an environment whose only egress is an HTTP proxy (like our build VM), prefix the neuron commands with `GAUNTLET_VIA_PROXY=1`: the SDK's chain client has no proxy support and direct TLS egress is intercepted there, so the repo ships a small routing shim (`gauntlet/netfix.py` + `scripts/testnet_relay.py`) that tunnels the connection through the local proxy with TLS still end-to-end. `scripts/testnet_probe.py` verifies the route and prints wallet balances.
 
 Current deployment status and blockers are tracked honestly in `CHECKLIST-SUBMIT.md`.
+
+**Live status (verified 8 Dec 2026, 22:55 WIB): subnet NetUID 688 on testnet** — created block 8,611,008, owned by coldkey `5CGAX6nm8KyFs93djx1R8cYQ3uEMoHDHzKG9Cda53bQZgBQt`; miner1 UID 1, validator1 UID 2; live loop ran (12/12 claims verified per round); owner weights committed (epoch 13, block 8,615,398) and revealed (epoch 14, block 8,615,800) — `Weights[688] = [(0, [(1, 65535)])]` in chain storage, and the pallet's consensus outputs prove the weights are effective (miner1 incentive 65535, consensus 65535, owner dividends 65535; runtime API block 8,616,920). Note: the SDK metagraph `W` display stays empty because this testnet runtime's `get_subnet_state` returns no weights/bonds keys — a display gap, not a chain failure; the storage + consensus numbers are the authoritative proof. Coldkey balance τ0.010664127.
 
 ## Layout
 
