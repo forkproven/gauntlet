@@ -1,0 +1,8 @@
+config,rounds,honest_share_pct,attacker_share_pct,burn_share_pct,cheat_claims_paid_pct,valid_claims_accepted_pct
+full,30,100.0,0.0,0.0,0.0,100.0
+no_commit_reveal,30,80.0,20.0,0.0,18.18,100.0
+no_replay_gate,30,50.0,50.0,0.0,18.18,100.0
+no_novelty_decay,30,100.0,0.0,0.0,0.0,100.0
+no_cost_normalization,30,76.16,23.84,0.0,18.18,100.0
+no_baseline_burn,30,76.16,23.84,0.0,18.18,100.0
+naive_damage_only,30,13.16,86.84,0.0,100.0,100.0

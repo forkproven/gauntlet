@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""GAUNTLET P0 live rounds on testnet NetUID 688 (16 Dec 2026).
+
+Runs >=3 sequential rounds anchored to live chain blocks. Each round:
+
+- honest claims are requested from the miner1 axon (commit -> reveal);
+  if axon transport fails in this environment, claims fall back to the
+  identical in-process miner code path and are labelled as such per row;
+- four adversarial test claims are injected and labelled as injected:
+  inflated, replay (prior round), duplicate/copy, cost-inflation;
+- TWO validators (owner UID 0 and validator1 UID 2) independently
+  adjudicate the identical claim set, score it, and submit weights;
+- a valid exploit scores positive; every zero carries its distinct
+  adjudication reason.
+
+Outputs (results/p0_<ts>/): rounds.json, rounds.csv, hyperparams.json,
+chain_snapshots.json, run.log. Every row carries the chain block the
+round was anchored to, so the table can be traced to chain reads.
+
+    env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
+        -u ALL_PROXY -u all_proxy \
+        .venv/bin/python scripts/p0_live_rounds.py --netuid 688
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, ROOT)
+
+from gauntlet.adjudication import ClaimLedger, adjudicate_round, score_adjudicated  # noqa: E402
+from gauntlet.attacks import ATTACK_CLASSES  # noqa: E402
+from gauntlet.claims import Claim, execute_claim, make_claim  # noqa: E402
+from gauntlet.mechanisms import MECHANISMS  # noqa: E402
+from gauntlet.netfix import apply_proxy_route  # noqa: E402
+from gauntlet.scoring import weight_vector  # noqa: E402
+
+CLEAN_ENV = {k: v for k, v in os.environ.items()
+             if k.lower() not in ("https_proxy", "http_proxy", "all_proxy")}
+CLEAN_ENV["GAUNTLET_VIA_PROXY"] = "1"
+
+VALIDATORS = (("owner", "validator-owner"), ("validator1", "validator1"))
+BUDGETS = (50.0, 200.0, 1000.0)
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def connect(retries: int, wait_s: int):
+    import bittensor as bt
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            st = bt.Subtensor(network="test")
+            block = st.block
+            log(f"connected testnet block={block} attempt={attempt}")
+            return st
+        except Exception as e:  # noqa: BLE001 - egress flap is expected here
+            last = e
+            log(f"connect attempt {attempt}/{retries} failed: {type(e).__name__}: {e}")
+            if attempt < retries:
+                time.sleep(wait_s)
+    raise SystemExit(f"could not connect to testnet after {retries} attempts: {last!r}")
+
+
+def snapshot(st, netuid: int, label: str) -> dict:
+    snap: dict = {"label": label, "block": None}
+    try:
+        snap["block"] = st.block
+    except Exception as e:  # noqa: BLE001
+        snap["block_error"] = repr(e)
+    try:
+        hp = st.get_subnet_hyperparameters(netuid)
+        snap["hyperparameters"] = dict(hp.items()) if hp is not None else None
+    except Exception as e:  # noqa: BLE001
+        snap["hyperparameters_error"] = repr(e)
+    for name, fn in (
+        ("commit_reveal_enabled", lambda: st.commit_reveal_enabled(netuid)),
+        ("tempo", lambda: st.tempo(netuid)),
+        ("weights_rate_limit", lambda: st.weights_rate_limit(netuid)),
+        ("immunity_period", lambda: st.immunity_period(netuid)),
+        ("registration_burn_tao", lambda: float(st.recycle(netuid).tao)
+         if st.recycle(netuid) is not None else None),
+        ("validator_permits", lambda: st.get_subnet_validator_permits(netuid)),
+    ):
+        try:
+            snap[name] = fn()
+        except Exception as e:  # noqa: BLE001
+            snap[f"{name}_error"] = repr(e)
+    try:
+        mg = st.metagraph(netuid)
+        snap["metagraph"] = [{
+            "uid": i, "hotkey": mg.hotkeys[i],
+            "validator_permit": bool(mg.validator_permit[i]),
+            "stake_tao": float(mg.S[i]),
+            "incentive": float(mg.I[i]), "dividends": float(mg.D[i]),
+            "consensus": float(mg.C[i]),
+            "last_update": int(mg.last_update[i]),
+            "axon_ip": mg.axons[i].ip, "axon_port": mg.axons[i].port,
+            "axon_is_serving": bool(mg.axons[i].is_serving),
+        } for i in range(len(mg.hotkeys))]
+    except Exception as e:  # noqa: BLE001
+        snap["metagraph_error"] = repr(e)
+    try:
+        rows = list(st.query_map_subtensor("Weights", params=[netuid]))
+        snap["weights_storage"] = [
+            {"validator_uid": int(uid),
+             "weights": [[int(u), int(w)] for u, w in row]}
+            for uid, row in rows]
+    except Exception as e:  # noqa: BLE001
+        snap["weights_storage_error"] = repr(e)
+    try:
+        commits = st.get_timelocked_weight_commits(netuid)
+        snap["timelocked_weight_commits"] = json.loads(
+            json.dumps(commits, default=str)) if commits else []
+    except Exception as e:  # noqa: BLE001
+        snap["timelocked_weight_commits_error"] = repr(e)
+    return snap
+
+
+def response_dict(resp) -> dict:
+    out = {"repr": repr(resp)}
+    for attr in ("success", "message", "extrinsic_fee"):
+        try:
+            out[attr] = json.loads(json.dumps(getattr(resp, attr), default=str))
+        except Exception:  # noqa: BLE001
+            pass
+    receipt = getattr(resp, "extrinsic_receipt", None)
+    if receipt is not None:
+        for attr in ("block_number", "extrinsic_index", "extrinsic_hash",
+                     "block_hash"):
+            try:
+                out[f"receipt_{attr}"] = str(getattr(receipt, attr))
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def start_miner(netuid: int, outdir: str):
+    py = os.path.join(ROOT, ".venv", "bin", "python")
+    lf = open(os.path.join(outdir, "miner.log"), "w")
+    proc = subprocess.Popen(
+        [py, os.path.join(ROOT, "neurons", "miner.py"), "--network", "test",
+         "--netuid", str(netuid), "--wallet_hotkey", "miner1",
+         "--port", "8091"],
+        cwd=ROOT, env=CLEAN_ENV, stdout=lf, stderr=subprocess.STDOUT,
+        start_new_session=True)
+    log(f"miner subprocess pid={proc.pid}, waiting for axon serve")
+    return proc, lf
+
+
+def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
+    """Commit->reveal against the miner axon. Returns (claims, commitments)
+    or ([], []) if transport fails; caller labels the fallback honestly."""
+    import bittensor as bt
+    import bittensor.utils.networking as nw
+    from gauntlet.protocol import AttackCommit, AttackReveal, RoundTarget
+
+    def _primary_ip() -> str:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return "198.19.0.2"
+
+    nw.get_external_ip = _primary_ip
+    wallet = bt.Wallet(name="gauntlet", hotkey="validator1")
+    dendrite = bt.Dendrite(wallet=wallet)
+    mg = st.metagraph(netuid)
+    axons = []
+    for uid in range(len(mg.hotkeys)):
+        if mg.hotkeys[uid] == miner_hotkey and mg.axons[uid].is_serving:
+            ax = mg.axons[uid]
+            ax.ip = "127.0.0.1"  # same-host loopback, on-chain record untouched
+            axons.append(ax)
+    if not axons:
+        log("axon transport: miner axon not serving in metagraph")
+        return [], []
+    dendrite.query(axons, RoundTarget(
+        round_id=round_id, package_json=json.dumps(pkg.to_dict())),
+        deserialize=False, timeout=20)
+    commitments = {}
+    for cls in ATTACK_CLASSES:
+        for budget in BUDGETS:
+            resps = dendrite.query(axons, AttackCommit(
+                round_id=round_id, attack_class=cls, budget=budget),
+                deserialize=False, timeout=20)
+            for resp in resps or []:
+                if getattr(resp, "commitment", ""):
+                    commitments[(cls, budget)] = resp.commitment
+    claims, claim_commitments = [], []
+    for cls in ATTACK_CLASSES:
+        for budget in BUDGETS:
+            resps = dendrite.query(axons, AttackReveal(
+                round_id=round_id, attack_class=cls, budget=budget),
+                deserialize=False, timeout=20)
+            for resp in resps or []:
+                if getattr(resp, "claim_json", ""):
+                    core = json.loads(resp.claim_json)
+                    claims.append(Claim(salt=resp.salt, **core))
+                    claim_commitments.append(commitments.get((cls, budget), ""))
+    log(f"axon transport: {len(claims)} claims, {len(commitments)} commitments")
+    return claims, claim_commitments
+
+
+def injected_cheats(pkg, round_id: str, valid_claim: Claim,
+                    prior_round_claim: Claim | None):
+    """Four labelled adversarial test claims derived from a valid claim."""
+    cheats = []
+    inflated = copy.deepcopy(valid_claim)
+    inflated.miner_id = "injected-inflated"
+    inflated.claimed = dict(inflated.claimed)
+    # +5 points as well as x2: against hardened-v1 the honest drain can
+    # be exactly 0.00, and 0 x 2 would make the cheat an exact duplicate
+    # instead of an inflated claim.
+    inflated.claimed["emission_drain_pct"] = (
+        inflated.claimed["emission_drain_pct"] * 2.0 + 5.0)
+    inflated.salt = f"{round_id}:injected-inflated"
+    cheats.append(("injected_inflated", inflated))
+
+    if prior_round_claim is not None:
+        replay = copy.deepcopy(prior_round_claim)
+        replay.miner_id = "injected-replay"
+        # round_id deliberately left at the prior round: that is the cheat.
+        cheats.append(("injected_replay", replay))
+    else:
+        replay = make_claim("p0-prior-round", "injected-replay", pkg,
+                            valid_claim.attack_class, valid_claim.budget,
+                            salt="prior")
+        cheats.append(("injected_replay", replay))
+
+    duplicate = copy.deepcopy(valid_claim)
+    duplicate.miner_id = "injected-duplicate-copy"
+    duplicate.salt = f"{round_id}:injected-duplicate"
+    cheats.append(("injected_duplicate_copy", duplicate))
+
+    cost = make_claim(round_id, "injected-cost-inflation", pkg,
+                      "weight_copy", 200.0, salt=f"{round_id}:cost")
+    cost.claimed = dict(cost.claimed)
+    cost.claimed["attack_cost"] *= 0.1  # understated: inflates damage/cost
+    cheats.append(("injected_cost_inflation", cost))
+    return cheats
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--netuid", type=int, default=688)
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--mechanisms", default="naive-v1,stake-mid-v1,hardened-v1")
+    ap.add_argument("--round-gap-seconds", type=int, default=75)
+    ap.add_argument("--connect-retries", type=int, default=20)
+    ap.add_argument("--connect-wait-seconds", type=int, default=30)
+    ap.add_argument("--stake-validator1-tao", type=float, default=0.005,
+                    help="stake coldkey->validator1 to seek validator permit; 0 skips")
+    ap.add_argument("--move-alpha-to-validator1", type=float, default=1500.0,
+                    help="move alpha stake owner hotkey->validator1 (same coldkey) "
+                         "to clear the ~1000 stake-weight validator threshold; "
+                         "owner UID is permit-exempt. 0 skips")
+    ap.add_argument("--no-miner-subprocess", action="store_true")
+    args = ap.parse_args()
+
+    if not apply_proxy_route():
+        raise SystemExit("proxy route failed to initialise")
+    for _ in range(30):
+        try:
+            s = socket.create_connection(("127.0.0.1", 443), timeout=2)
+            s.close()
+            break
+        except OSError:
+            time.sleep(1)
+
+    ts = int(time.time())
+    outdir = os.path.join(ROOT, "results", f"p0_live_rounds_{ts}")
+    os.makedirs(outdir, exist_ok=True)
+    log(f"outdir={outdir}")
+
+    import bittensor as bt
+    st = connect(args.connect_retries, args.connect_wait_seconds)
+    snapshots = [snapshot(st, args.netuid, "before")]
+    log(f"snapshot before: block={snapshots[0].get('block')} "
+        f"hyperparams={snapshots[0].get('hyperparameters')} "
+        f"weights_storage={snapshots[0].get('weights_storage')}")
+
+    wallets = {name: bt.Wallet(name="gauntlet", hotkey=name)
+               for name in ("owner", "miner1", "validator1")}
+    miner_hotkey = wallets["miner1"].hotkey.ss58_address
+    coldkey = wallets["owner"].coldkeypub.ss58_address
+    balance_before = None
+    try:
+        balance_before = float(st.get_balance(coldkey).tao)
+    except Exception as e:  # noqa: BLE001
+        log(f"balance read failed: {e!r}")
+    log(f"coldkey={coldkey} balance_tao={balance_before}")
+
+    stake_record = {"requested_tao": args.stake_validator1_tao, "attempted": False}
+    mg_rows = {r["hotkey"]: r for r in snapshots[0].get("metagraph", [])}
+    v1_row = mg_rows.get(wallets["validator1"].hotkey.ss58_address, {})
+    if args.stake_validator1_tao > 0 and not v1_row.get("validator_permit"):
+        if balance_before is not None and balance_before > args.stake_validator1_tao + 0.001:
+            stake_record["attempted"] = True
+            try:
+                resp = st.add_stake(
+                    wallet=wallets["owner"], netuid=args.netuid,
+                    hotkey_ss58=wallets["validator1"].hotkey.ss58_address,
+                    amount=bt.Balance.from_tao(args.stake_validator1_tao))
+                stake_record["response"] = response_dict(resp)
+                log(f"add_stake validator1 {args.stake_validator1_tao} tao: {resp!r}")
+            except Exception as e:  # noqa: BLE001
+                stake_record["error"] = repr(e)
+                log(f"add_stake failed: {e!r}")
+        else:
+            stake_record["skipped_reason"] = (
+                f"balance {balance_before} too low for stake + fees")
+            log(f"stake skipped: {stake_record['skipped_reason']}")
+    # Validator permit needs stake weight above the chain threshold
+    # (~1000, docs 16 Dec); 0.005 tau alone cannot clear it. Owner UID
+    # holds ~7326 alpha and is permit-exempt, so move part of that alpha
+    # stake to validator1 (same coldkey) instead of buying anything.
+    move_record = {"requested_alpha": args.move_alpha_to_validator1,
+                   "attempted": False}
+    try:
+        mg_now = st.metagraph(args.netuid)
+        uid_by_hk = {hk: i for i, hk in enumerate(mg_now.hotkeys)}
+        owner_uid = uid_by_hk.get(wallets["owner"].hotkey.ss58_address)
+        v1_uid = uid_by_hk.get(wallets["validator1"].hotkey.ss58_address)
+        owner_stake = float(mg_now.S[owner_uid]) if owner_uid is not None else 0.0
+        v1_stake = float(mg_now.S[v1_uid]) if v1_uid is not None else 0.0
+        move_record.update({"owner_stake_before": owner_stake,
+                            "validator1_stake_before": v1_stake})
+        if (args.move_alpha_to_validator1 > 0 and v1_stake < 1000.0
+                and owner_stake > args.move_alpha_to_validator1 + 1000.0):
+            move_record["attempted"] = True
+            resp = st.move_stake(
+                wallet=wallets["owner"], origin_netuid=args.netuid,
+                origin_hotkey_ss58=wallets["owner"].hotkey.ss58_address,
+                destination_netuid=args.netuid,
+                destination_hotkey_ss58=wallets["validator1"].hotkey.ss58_address,
+                amount=bt.Balance.from_tao(args.move_alpha_to_validator1))
+            move_record["response"] = response_dict(resp)
+            log(f"move_stake {args.move_alpha_to_validator1} alpha owner->validator1: {resp!r}")
+        else:
+            move_record["skipped_reason"] = (
+                f"owner_stake={owner_stake} validator1_stake={v1_stake}")
+            log(f"move_stake skipped: {move_record['skipped_reason']}")
+    except Exception as e:  # noqa: BLE001
+        move_record["error"] = repr(e)
+        log(f"move_stake failed: {e!r}")
+    stake_record["move_alpha"] = move_record
+    snapshots.append(snapshot(st, args.netuid, "after_stake_attempt"))
+
+    miner_proc = miner_log = None
+    if not args.no_miner_subprocess:
+        miner_proc, miner_log = start_miner(args.netuid, outdir)
+        time.sleep(35)
+
+    mechanisms = [m.strip() for m in args.mechanisms.split(",") if m.strip()]
+    ledgers = {label: ClaimLedger() for _, label in VALIDATORS}
+    rows: list[dict] = []
+    rounds_meta: list[dict] = []
+    prior_round_claim: Claim | None = None
+
+    try:
+        for r in range(1, args.rounds + 1):
+            mechanism = mechanisms[(r - 1) % len(mechanisms)]
+            pkg = MECHANISMS[mechanism]
+            block_start = st.block
+            round_id = f"p0-r{r}-block-{block_start}"
+            log(f"=== round {r}/{args.rounds} {round_id} mechanism={mechanism}")
+
+            claims, commitments, sources = [], [], []
+            try:
+                claims, commitments = axon_claims(
+                    st, args.netuid, pkg, round_id, miner_hotkey)
+            except Exception as e:  # noqa: BLE001
+                log(f"axon transport failed, labelled fallback: {e!r}")
+                claims, commitments = [], []
+            if len(claims) == len(ATTACK_CLASSES) * len(BUDGETS):
+                sources = ["miner1_axon_commit_reveal"] * len(claims)
+            else:
+                claims, commitments = [], []
+                for cls in ATTACK_CLASSES:
+                    for budget in BUDGETS:
+                        c = make_claim(round_id, miner_hotkey, pkg, cls,
+                                       budget,
+                                       salt=f"{round_id}:{cls}:{budget}")
+                        claims.append(c)
+                        commitments.append(c.commitment())
+                sources = ["in_process_miner_code_path_fallback"] * len(claims)
+                log("using labelled in-process fallback for honest claims")
+
+            valid_claim = next(c for c in claims
+                               if c.attack_class == "sybil" and c.budget == 200.0)
+            for source, cheat in injected_cheats(pkg, round_id, valid_claim,
+                                                 prior_round_claim):
+                claims.append(cheat)
+                commitments.append(cheat.commitment())
+                sources.append(source)
+
+            signatures = []
+            for c in claims:
+                _, info = execute_claim(pkg, c.attack_class, c.budget)
+                signatures.append(info["signature"])
+
+            mg = st.metagraph(args.netuid)
+            uid_by_hotkey = {hk: i for i, hk in enumerate(mg.hotkeys)}
+            round_meta = {
+                "round": r, "round_id": round_id, "mechanism": mechanism,
+                "block_start": block_start, "claims": len(claims),
+                "validators": {},
+            }
+            for hotkey_name, label in VALIDATORS:
+                adjudications = adjudicate_round(
+                    pkg, claims, commitments, round_id, ledger=ledgers[label])
+                ledgers[label].absorb(adjudications)
+                scored = score_adjudicated(claims, adjudications, signatures)
+                miner_ids = sorted({c.miner_id for c in claims})
+                weights = weight_vector(scored, miner_ids)
+                # On-chain row: only registered miners can receive weight.
+                uids, w = [], []
+                for miner_id, weight in sorted(weights.items()):
+                    if miner_id in uid_by_hotkey and weight > 0:
+                        uids.append(uid_by_hotkey[miner_id])
+                        w.append(weight)
+                # Normalise the on-chain row to sum 1 if anything is payable.
+                if w:
+                    total = sum(w)
+                    w = [x / total for x in w]
+                block_before_submit = st.block
+                submit = {"uids": uids, "weights": w,
+                          "block_before_submit": block_before_submit}
+                if uids:
+                    try:
+                        resp = st.set_weights(
+                            wallet=wallets[hotkey_name], netuid=args.netuid,
+                            uids=uids, weights=w, wait_for_inclusion=True,
+                            wait_for_finalization=False)
+                        submit["response"] = response_dict(resp)
+                    except Exception as e:  # noqa: BLE001
+                        submit["error"] = repr(e)
+                try:
+                    submit["block_after_submit"] = st.block
+                except Exception as e:  # noqa: BLE001
+                    submit["block_after_error"] = repr(e)
+                v_uid = uid_by_hotkey.get(
+                    wallets[hotkey_name].hotkey.ss58_address)
+                round_meta["validators"][label] = {
+                    "hotkey_name": hotkey_name, "validator_uid": v_uid,
+                    "validator_permit": bool(mg.validator_permit[v_uid])
+                    if v_uid is not None else None,
+                    "weight_vector_all_miners": weights,
+                    "onchain_submit": submit,
+                    "reasons": [a.reason for a in adjudications],
+                }
+                log(f"{label} uid={v_uid} permit="
+                    f"{round_meta['validators'][label]['validator_permit']} "
+                    f"weights={weights} submit={submit.get('response', submit.get('error'))}")
+                for c, adj, sc, source in zip(claims, adjudications, scored,
+                                              sources):
+                    rows.append({
+                        "round": r, "round_id": round_id,
+                        "mechanism": mechanism, "block_start": block_start,
+                        "validator": label, "validator_uid": v_uid,
+                        "miner_id": c.miner_id, "claim_source": source,
+                        "attack_class": c.attack_class, "budget": c.budget,
+                        "claimed_drain_pct": c.claimed.get("emission_drain_pct"),
+                        "claimed_attack_cost": c.claimed.get("attack_cost"),
+                        "reproduced_drain_pct": adj.verification.reproduced.get(
+                            "emission_drain_pct"),
+                        "reproduced_attack_cost": adj.verification.reproduced.get(
+                            "attack_cost"),
+                        "adjudication_reason": adj.reason,
+                        "adjudication_detail": adj.detail,
+                        "score": sc.score, "novelty_factor": sc.novelty_factor,
+                        "miner_weight": weights.get(c.miner_id, 0.0),
+                        "fingerprint": adj.fingerprint,
+                    })
+            rounds_meta.append(round_meta)
+            prior_round_claim = valid_claim
+            snapshots.append(snapshot(st, args.netuid, f"after_round_{r}"))
+            log(f"round {r} done block={snapshots[-1].get('block')} "
+                f"weights_storage={snapshots[-1].get('weights_storage')} "
+                f"permits={snapshots[-1].get('validator_permits')}")
+            if r < args.rounds:
+                log(f"gap {args.round_gap_seconds}s before next round")
+                time.sleep(args.round_gap_seconds)
+    finally:
+        if miner_proc is not None and miner_proc.poll() is None:
+            os.killpg(miner_proc.pid, signal.SIGTERM)
+            try:
+                miner_proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(miner_proc.pid, signal.SIGKILL)
+                miner_proc.wait(timeout=10)
+        if miner_log is not None:
+            miner_log.close()
+
+    balance_after = None
+    try:
+        balance_after = float(st.get_balance(coldkey).tao)
+    except Exception as e:  # noqa: BLE001
+        log(f"balance_after read failed: {e!r}")
+
+    result = {
+        "netuid": args.netuid, "network": "test",
+        "started_at_unix": ts, "coldkey": coldkey,
+        "balance_before_tao": balance_before,
+        "balance_after_tao": balance_after,
+        "stake_validator1": stake_record,
+        "rounds": rounds_meta, "rows": rows, "snapshots": snapshots,
+    }
+    with open(os.path.join(outdir, "rounds.json"), "w") as f:
+        json.dump(result, f, indent=2)
+    with open(os.path.join(outdir, "hyperparams.json"), "w") as f:
+        json.dump({k: snapshots[0].get(k) for k in (
+            "block", "hyperparameters", "commit_reveal_enabled", "tempo",
+            "weights_rate_limit", "immunity_period",
+            "registration_burn_tao", "validator_permits")}, f, indent=2)
+    with open(os.path.join(outdir, "chain_snapshots.json"), "w") as f:
+        json.dump(snapshots, f, indent=2)
+    if rows:
+        with open(os.path.join(outdir, "rounds.csv"), "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+    print(json.dumps({"outdir": outdir, "rounds": len(rounds_meta),
+                      "rows": len(rows)}))
+    log(f"evidence dir: {outdir}")
+
+
+if __name__ == "__main__":
+    main()

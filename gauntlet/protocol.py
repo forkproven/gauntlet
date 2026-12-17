@@ -29,6 +29,8 @@ try:
 
     class AttackReveal(bt.Synapse):
         round_id: str = ""
+        attack_class: str = ""
+        budget: float = 0.0
         claim_json: str = ""
         salt: str = ""
         verified: bool = False

@@ -36,9 +36,19 @@ class AttackPlan:
     cost_breakdown: dict = field(default_factory=dict)
 
     def signature(self) -> tuple:
-        """Coarse signature used for novelty decay: class + rounded params."""
+        """Coarse signature used for novelty decay: class + strategy shape.
+
+        Identity-count params (n_bots / n_copies / ring_size) are excluded
+        deliberately: a coordinated ring varying only its size or budget
+        is still the same attack shape, so its variants novelty-decay
+        geometrically instead of each scoring full (DeepSeek consult,
+        16 Dec 2026). Exact copies remain duplicate_copy zero via the
+        adjudication fingerprint, which does include claimed metrics.
+        """
+        count_keys = {"n_bots", "n_copies", "ring_size"}
         items = tuple(sorted((k, round(float(v), 1) if isinstance(v, (int, float)) else v)
-                             for k, v in self.params.items()))
+                             for k, v in self.params.items()
+                             if k not in count_keys))
         return (self.attack_class, items)
 
 

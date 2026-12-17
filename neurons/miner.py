@@ -12,7 +12,11 @@ Modes:
   live     attach to a registered testnet netuid and serve an axon.
 """
 
-from __future__ import annotations
+# NOTE: no `from __future__ import annotations` in this file on purpose:
+# bittensor Axon.attach() reads forward_fn annotations with
+# inspect.signature() and requires the *class*, not a string. The forward
+# functions in live() are defined after the module-level import, so their
+# parameter annotations resolve to the real Synapse classes at def time.
 
 import argparse
 import json
@@ -24,6 +28,19 @@ sys.path.insert(0, __file__.rsplit("/neurons/", 1)[0])
 from gauntlet.mechanisms import MECHANISMS, MechanismPackage
 from gauntlet.claims import make_claim
 from gauntlet.round import run_local_round
+
+
+def _primary_ip() -> str:
+    """Primary interface IP (no traffic sent; UDP connect only)."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
 
 
 def mock_round(mechanism: str) -> None:
@@ -85,7 +102,8 @@ def live(args) -> None:
             synapse.salt = claim.salt
         return synapse
 
-    axon = bt.Axon(wallet=wallet, port=args.port)
+    axon = bt.Axon(wallet=wallet, port=args.port,
+                   external_ip=args.external_ip)
     axon.attach(forward_fn=forward_target)
     axon.attach(forward_fn=forward_commit)
     axon.attach(forward_fn=forward_reveal)
@@ -106,6 +124,13 @@ def main() -> None:
     ap.add_argument("--wallet_name", default="gauntlet")
     ap.add_argument("--wallet_hotkey", default="miner1")
     ap.add_argument("--port", type=int, default=8091)
+    # Testnet loopback/LAN: this VM has no routable public IP
+    # (bittensor's get_external_ip() curls ipinfo.io and fails behind the
+    # egress proxy). Default = the VM's primary interface IP (198.19.0.2):
+    # the chain REJECTS 127.0.0.1 at serve time (Custom error 11), while
+    # the interface IP is a real address the same-host validator can
+    # connect to directly. Override with --external-ip when needed.
+    ap.add_argument("--external-ip", default=_primary_ip())
     args = ap.parse_args()
     if args.mock or args.netuid is None:
         mock_round(args.mechanism)

@@ -7,8 +7,10 @@ Rules (design §3):
 - **Novelty decay:** near-duplicate attacks (same signature cluster as an
   earlier verified claim in the round) earn geometrically decaying credit —
   anti-weight-copying applied to the attackers themselves.
-- A claim that fails re-execution earns **zero**, regardless of what it
-  claimed.
+- A valid exploit earns a **positive** score. Zero is reserved for
+  cheating / failed claims (inflated, replay, duplicate/copy,
+  cost-inflation, protocol mismatch), adjudicated in
+  ``gauntlet.adjudication`` with a distinct recorded reason per zero.
 - Across rounds, scores are smoothed with an EMA (alpha = 0.1, per the
   validator-scoring patterns of top subnets: stability across rounds, with
   a hard liveness cutoff — a miner inactive for a round decays toward 0
@@ -32,17 +34,28 @@ class ScoredClaim:
     verification: Verification
     novelty_factor: float
     score: float
+    # Adjudication reason (gauntlet.adjudication): "valid" for a scored
+    # exploit, otherwise the distinct reason this claim scored zero.
+    reason: str = ""
 
 
 def score_round(claims: list[Claim],
                 verifications: list[Verification],
-                signatures: list[tuple]) -> list[ScoredClaim]:
-    """Score one round of revealed claims, in reveal order."""
+                signatures: list[tuple],
+                reasons: list[str] | None = None) -> list[ScoredClaim]:
+    """Score one round of revealed claims, in reveal order.
+
+    A verified exploit scores positive (damage per unit cost, novelty
+    decayed for near-duplicates). Zero comes only from a failed /
+    adjudicated-out claim, and ``reasons`` records why, per claim.
+    """
+    reasons = reasons or [""] * len(claims)
     seen: dict[tuple, int] = {}
     out: list[ScoredClaim] = []
-    for claim, verif, sig in zip(claims, verifications, signatures):
+    for claim, verif, sig, reason in zip(claims, verifications, signatures,
+                                         reasons):
         if not verif.ok:
-            out.append(ScoredClaim(claim, verif, 0.0, 0.0))
+            out.append(ScoredClaim(claim, verif, 0.0, 0.0, reason))
             continue
         count = seen.get(sig, 0)
         seen[sig] = count + 1
@@ -50,7 +63,7 @@ def score_round(claims: list[Claim],
         drain = float(verif.reproduced["emission_drain_pct"])
         cost = max(float(verif.reproduced["attack_cost"]), 1e-9)
         score = (drain / cost) * novelty
-        out.append(ScoredClaim(claim, verif, novelty, score))
+        out.append(ScoredClaim(claim, verif, novelty, score, reason))
     return out
 
 

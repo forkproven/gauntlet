@@ -14,11 +14,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .adjudication import (Adjudication, ClaimLedger, adjudicate_round,
+                           score_adjudicated)
 from .attacks import ATTACK_CLASSES
-from .claims import Claim, Verification, execute_claim, make_claim, verify_claim
+from .claims import Claim, Verification, execute_claim, make_claim
 from .grading import STANDARD_BUDGETS, grade_mechanism
 from .mechanisms import MechanismPackage
-from .scoring import ScoredClaim, score_round, weight_vector
+from .scoring import ScoredClaim, weight_vector
 
 
 @dataclass
@@ -27,6 +29,7 @@ class RoundResult:
     mechanism: str
     claims: list[Claim] = field(default_factory=list)
     verifications: list[Verification] = field(default_factory=list)
+    adjudications: list[Adjudication] = field(default_factory=list)
     scored: list[ScoredClaim] = field(default_factory=list)
     weights: dict[str, float] = field(default_factory=dict)
     grade: dict = field(default_factory=dict)
@@ -34,7 +37,8 @@ class RoundResult:
 
 def run_local_round(pkg: MechanismPackage, round_id: str = "local-1",
                     miner_ids: list[str] | None = None,
-                    budgets: tuple = STANDARD_BUDGETS) -> RoundResult:
+                    budgets: tuple = STANDARD_BUDGETS,
+                    ledger: ClaimLedger | None = None) -> RoundResult:
     """Run one complete round locally.
 
     Miner assignment is deterministic: miners rotate across attack classes
@@ -51,23 +55,25 @@ def run_local_round(pkg: MechanismPackage, round_id: str = "local-1",
         claims.append(claim)
         commitments[claim.miner_id + cls + str(budget)] = claim.commitment()
 
-    verifications: list[Verification] = []
+    commitment_list = [commitments[c.miner_id + c.attack_class + str(c.budget)]
+                       for c in claims]
+    adjudications = adjudicate_round(pkg, claims, commitment_list, round_id,
+                                      ledger=ledger)
+    verifications = [a.verification for a in adjudications]
     signatures: list[tuple] = []
     class_results: dict[str, list[dict]] = {}
-    for claim in claims:
-        key = claim.miner_id + claim.attack_class + str(claim.budget)
-        verif = verify_claim(pkg, claim, commitments[key])
-        verifications.append(verif)
+    for claim, adj in zip(claims, adjudications):
         _, info = execute_claim(pkg, claim.attack_class, claim.budget)
         signatures.append(info["signature"])
-        if verif.ok:
-            entry = dict(verif.reproduced)
+        if adj.ok:
+            entry = dict(adj.verification.reproduced)
             entry["budget"] = claim.budget
             class_results.setdefault(claim.attack_class, []).append(entry)
 
-    scored = score_round(claims, verifications, signatures)
+    scored = score_adjudicated(claims, adjudications, signatures)
     weights = weight_vector(scored, miner_ids)
     grade = grade_mechanism(class_results)
     return RoundResult(round_id=round_id, mechanism=pkg.name, claims=claims,
-                       verifications=verifications, scored=scored,
+                       verifications=verifications,
+                       adjudications=adjudications, scored=scored,
                        weights=weights, grade=grade)
