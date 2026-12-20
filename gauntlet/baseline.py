@@ -14,8 +14,15 @@ open-source baseline attacker:
 - A verified claim earns ``M = max(0, U - U_baseline - epsilon)`` where
   ``U = verified_damage / max(verified_cost, C_MIN)``. Equal to the
   baseline, worse than the baseline, or within epsilon of it: exactly
-  zero. A novel attack class with no baseline entry has
-  ``U_baseline = 0``, so verified novel damage is paid.
+  zero. A novel attack class (or a known class at a non-standard
+  budget) does **not** get ``U_baseline = 0``: measured 20 Dec 2026, a
+  trivial invented-class claim (damage 2, cost 5) took 68.81% of
+  emission against 2 honest miners under that rule, and a known class
+  at budget 201 missed its baseline entry entirely. Missing entries
+  fall back conservatively — same class: the class's maximum baseline
+  utility; novel class: the maximum baseline utility in the whole
+  table — so novel damage is paid only when it beats the best thing
+  the public library already does.
 - Raw score ``S = M**2 * novelty_factor`` (quadratic margin, as in the
   field pattern: margin above a public baseline, squared).
 - **Burn rule:** if no claim in the round has a positive margin, 100%
@@ -44,9 +51,17 @@ from .grading import STANDARD_BUDGETS
 from .attacks import ATTACK_CLASSES
 from .mechanisms import MechanismPackage
 
-BASELINE_VERSION = "baseline-v1"
+BASELINE_VERSION = "baseline-v2"
 EPSILON = 1e-9
 C_MIN = 1.0
+# Best-of-grid baseline budgets (20 Dec 2026, consult grid-search):
+# utility peaks at small budgets (measured: naive-v1 sybil U=1.226 at
+# budget 5 vs 0.669 max over the standard 50/200/1000 grid), so a
+# baseline sampled only at standard budgets pays miners for finding
+# the cheap end of the same public library. The baseline grid now
+# includes the small-budget peak region; off-grid claims fall back
+# to the class maximum over this grid.
+BASELINE_BUDGETS = (1.0, 2.0, 5.0, 10.0, 20.0) + STANDARD_BUDGETS
 
 
 @dataclass(frozen=True)
@@ -63,7 +78,7 @@ class BaselineEntry:
 
 
 def compute_baseline(pkg: MechanismPackage,
-                     budgets: tuple = STANDARD_BUDGETS,
+                     budgets: tuple = BASELINE_BUDGETS,
                      attack_classes: tuple = ATTACK_CLASSES,
                      ) -> dict[tuple[str, float], BaselineEntry]:
     """Run the public baseline attacker against one mechanism.
@@ -84,6 +99,34 @@ def compute_baseline(pkg: MechanismPackage,
     return table
 
 
+def compute_baseline_multiseed(
+        pkg: MechanismPackage, seeds: tuple = (0, 1, 2),
+        budgets: tuple = BASELINE_BUDGETS,
+        attack_classes: tuple = ATTACK_CLASSES,
+        ) -> dict[tuple[str, float], BaselineEntry]:
+    """Baseline table hardened against seed-shopping (20 Dec 2026).
+
+    A target designer who picks the package seed can shop for a seed
+    where the public baseline happens to damage little, inflating
+    every miner margin against that target. The multi-seed table
+    takes, per (class, budget), the entry with the *maximum* utility
+    over ``pkg.seed + offset`` for each offset in ``seeds`` — the
+    baseline a claim must beat is the best the public library does
+    on any of those populations, not the luckiest draw. Deterministic:
+    same package, same table, every validator.
+    """
+    from dataclasses import replace
+    merged: dict[tuple[str, float], BaselineEntry] = {}
+    for offset in seeds:
+        seeded = replace(pkg, seed=pkg.seed + int(offset))
+        for key, entry in compute_baseline(seeded, budgets,
+                                           attack_classes).items():
+            current = merged.get(key)
+            if current is None or entry.utility > current.utility:
+                merged[key] = entry
+    return merged
+
+
 def baseline_hash(table: dict[tuple[str, float], BaselineEntry]) -> str:
     """Hash validators compare before scoring a round."""
     rows = [
@@ -97,9 +140,24 @@ def baseline_hash(table: dict[tuple[str, float], BaselineEntry]) -> str:
 
 def baseline_utility(table: dict[tuple[str, float], BaselineEntry],
                      attack_class: str, budget: float) -> float:
-    """Baseline U for a class/budget; novel class (no entry) -> 0."""
+    """Baseline U for a class/budget, conservative on missing entries.
+
+    Exact entry if present. Known class at a non-standard budget: the
+    class's maximum baseline utility (budget arbitrage must not erase
+    the baseline). Novel class: the maximum baseline utility in the
+    table (an invented class must beat the best public attack, not
+    zero). Empty table: 0.0.
+    """
     entry = table.get((attack_class, float(budget)))
-    return entry.utility if entry is not None else 0.0
+    if entry is not None:
+        return entry.utility
+    same_class = [e.utility for (cls, _), e in table.items()
+                  if cls == attack_class]
+    if same_class:
+        return max(same_class)
+    if table:
+        return max(e.utility for e in table.values())
+    return 0.0
 
 
 def margin(damage_pct: float, cost: float, baseline_u: float,
@@ -131,6 +189,7 @@ class MarginClaim:
     baseline_u: float
     novelty_factor: float = 1.0
     reason: str = ""        # adjudication reason, "" / "valid" if verified
+    family: str = ""        # novelty family (attack class); "" = own family
 
 
 @dataclass
@@ -141,11 +200,16 @@ class MarginResult:
     weights: dict[str, float]       # normalised weights incl. burn UID
 
 
+MAX_CLAIMS_PER_MINER = 12  # 4 classes x 3 standard budgets
+
+
 def score_margin_round(claims: list[MarginClaim],
                        miner_ids: list[str],
                        burn_uid: str,
                        valid_uids: set[str] | frozenset | None = None,
-                       epsilon: float = EPSILON) -> MarginResult:
+                       epsilon: float = EPSILON,
+                       max_claims_per_miner: int =
+                       MAX_CLAIMS_PER_MINER) -> MarginResult:
     """Score one round under margin-over-baseline + dedupe + burn.
 
     ``claims`` must be in commitment order (earliest first): the first
@@ -159,17 +223,48 @@ def score_margin_round(claims: list[MarginClaim],
     """
     seen_fingerprints: set[str] = set()
     per_claim: list[float] = []
-    totals = {m: 0.0 for m in miner_ids}
+    claims_per_miner: dict[str, int] = {}
     for claim in claims:
-        if not claim.verified or claim.fingerprint in seen_fingerprints:
+        # Per-hotkey claim cap (20 Dec 2026): one hotkey may score at
+        # most max_claims_per_miner claims per round (the standard
+        # 4 classes x 3 budgets grid); excess claims score zero, so
+        # claim-spraying from one identity cannot multiply credit.
+        seen_count = claims_per_miner.get(claim.miner_id, 0)
+        claims_per_miner[claim.miner_id] = seen_count + 1
+        if (not claim.verified
+                or claim.fingerprint in seen_fingerprints
+                or seen_count >= max_claims_per_miner):
             per_claim.append(0.0)
         else:
-            s = margin_score(claim.damage_pct, claim.cost,
-                             claim.baseline_u, claim.novelty_factor,
-                             epsilon)
-            per_claim.append(s)
-            totals[claim.miner_id] = totals.get(claim.miner_id, 0.0) + s
+            per_claim.append(margin_score(
+                claim.damage_pct, claim.cost, claim.baseline_u,
+                claim.novelty_factor, epsilon))
         seen_fingerprints.add(claim.fingerprint)
+
+    # Family saturation cap (20 Dec 2026, originator-capture round):
+    # a novelty family's total raw score may not exceed its single
+    # best claim. Spraying near-duplicate variants of one discovery
+    # therefore cannot multiply that family's pot — capture is bounded
+    # to one family's best-claim value, and distinct-family honest
+    # discoveries keep their own pot. Within a family the cap scales
+    # every claim proportionally, so commit-order shares inside the
+    # family (and single-family fixtures: 2v14, 3v6) are unchanged.
+    families: dict[str, list[int]] = {}
+    for i, claim in enumerate(claims):
+        if per_claim[i] > 0:
+            families.setdefault(claim.family or claim.fingerprint,
+                                []).append(i)
+    for idxs in families.values():
+        fam_total = sum(per_claim[i] for i in idxs)
+        fam_cap = max(per_claim[i] for i in idxs)
+        if fam_total > fam_cap > 0:
+            scale = fam_cap / fam_total
+            for i in idxs:
+                per_claim[i] *= scale
+
+    totals = {m: 0.0 for m in miner_ids}
+    for claim, s in zip(claims, per_claim):
+        totals[claim.miner_id] = totals.get(claim.miner_id, 0.0) + s
 
     total = sum(totals.values())
     if total > 0:

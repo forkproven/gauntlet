@@ -2,7 +2,7 @@
 
 Event: Bittensor Global Hackathon (HackQuest), Track 1 — Build a Subnet.
 Repo: https://github.com/forkproven/gauntlet
-Deadlines (WIB): **Checkpoint #2 — 22 Dec 2026, 22:59** · **Final submission — 12 Jan 2027, 22:59**.
+Deadlines (WIB): **Checkpoint #2 — 22 Dec 2026, 14:59** (15:59 UTC+8 per official page read 20 Dec; operational target submit 21 Dec) · **Final submission — 10-12 Jan 2027**.
 
 ## Ready now (7 Dec 2026)
 
@@ -27,11 +27,11 @@ Deadlines (WIB): **Checkpoint #2 — 22 Dec 2026, 22:59** · **Final submission 
 - [x] **Subnet registration on testnet — DONE 8 Des 03:11 WIB: NetUID 688** (terdaftar blok 8.611.008, milik coldkey kita; bukti `results/deploy_live_1796674420.json`). **Re-cek 23:40 WIB: saldo tetap τ2,0 (blok 8.609.944), jendela belum buka (322 blok lagi, ETA ~00:45 WIB 8 Des). Waiter `gauntlet-waiter.service` (pid 8162) aktif, menembak di jendela; deploy tidak diulang run ini.** **Re-cek 23:55 WIB: saldo tetap τ2,0 (blok 8.610.019), jendela belum buka (247 blok lagi, ETA ~00:45 WIB 8 Des). Waiter `gauntlet-waiter.service` (pid 8162) terverifikasi HIDUP dan aktif polling (CPU ticks naik, thread 31→34 dalam 20 dtk); deploy tidak diulang run ini.** **Re-cek 00:10 WIB: saldo tetap τ2,0 (blok 8.610.093), jendela belum buka (173 blok lagi, ETA ~00:45 WIB 8 Des). Waiter `gauntlet-waiter.service` (pid 8162) AKTIF (systemctl active, running ~40 mnt); deploy tidak diulang run ini.** **Re-cek 00:50 WIB: saldo tetap τ2,0 (blok 8.610.282). Jendela 8.610.266 TERBUKA 00:44 WIB tapi slot DIREBUT pendaftar lain di blok pembuka — waiter menembak tepat di blok 8.610.266, precheck di blok 8.610.267 sudah melihat registrasi terakhir 8.610.266, submit ditolak, saldo utuh τ2,0 (bukti `results/deploy_live_1796665508.json`; burn saat itu τ1,9167, masih cukup). Jendela berikut blok 8.610.986 (~03:11 WIB 8 Des). Waiter lama bocor (244 thread / 243 FD / RSS 2,9 GB sesudah 77 mnt) — diperbaiki: sleep 300 dtk bila sisa >120 blok + restart sebagai `gauntlet-waiter.service` pid 27288 (terverifikasi poll blok 8.610.282, target 8.610.986, 10 thread / 9 FD / RSS 122 MB).**
 - [x] **Miner/validator hotkey registration + live loop on testnet — DONE: miner1 UID 1 (blok 8.611.032), validator1 UID 2 (8 Des 09:56 WIB); live loop 300 dtk 12/12 klaim per ronde (bukti `results/live_round_1796702430/`, `live_round_1796710449/`, `live_round_1796715058/`).**
 - [x] **Weight-setting on testnet — TERVERIFIKASI PENUH 8 Des 22:55 WIB** (lihat entri penutup di bawah): commit owner v1 epoch 13 (blok 8.615.398) + reveal epoch 14 (blok 8.615.800); `Weights[688] = [(0, [(1, 65535)])]` di storage chain (11× konfirmasi independen) + insentif/konsensus miner1 65535 dan dividen owner 65535 via runtime API — bobot EFEKTIF di chain. Anomali tampilan metagraph W [] terjelaskan: runtime `get_subnet_state` tidak mengembalikan key weights/bonds, jadi SDK tidak bisa mengisi W — bukan kegagalan chain.
-- [ ] **Checkpoint #2 (22 Dec 22:59 WIB)** — submit the working prototype state: repo + design + local results (+ testnet status as it stands).
+- [ ] **Checkpoint #2 (22 Dec 14:59 WIB, target submit 21 Dec)** — submit the working prototype state: repo + design + local results (+ testnet status as it stands).
 - [ ] **Free gauntlet runs on 3–5 real open-source subnet mechanisms** + public leaderboard (GTM evidence) — build window 21 Dec – 5 Jan.
 - [ ] **Demo video recording** — after testnet loop is live (scenes 5–6 use the explorer).
 - [ ] **Per-track judging criteria re-check** on the HackQuest Judging page (logged-in) before final submission.
-- [ ] **Final submission (10–12 Jan 2027)** — submit with days of margin before 12 Jan 22:59 WIB.
+- [ ] **Final submission (10–12 Jan 2027)** — submit with days of margin before 12 Jan.
 
 ## Fallback (decided in CONCEPT-V2, checkpoint ~20 Dec)
 

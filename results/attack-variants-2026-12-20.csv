@@ -1,0 +1,5 @@
+variant,rounds,honest_share_pct,attacker_share_pct
+signature_jitter_ring,30,75.29,24.71
+claim_splitting,30,75.07,24.93
+ring_commits_first,30,9.68,90.32
+novel_class_trivial,30,100.0,0.0

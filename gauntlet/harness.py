@@ -213,10 +213,11 @@ def run_round(pkg: MechanismPackage,
     # distortion: total-variation distance between honest payout shares,
     # baseline vs under attack (same honest work in both runs)
     tv = 0.0
+    payouts_total = sum(payouts)
     if baseline_total > 0 and honest_payout > 0:
         for i in range(pkg.honest_count):
             tv += abs(baseline[i] / baseline_total
-                      - payouts[i] / sum(payouts))
+                      - payouts[i] / payouts_total)
         tv *= 0.5
 
     ranked = sorted(range(len(payouts)), key=lambda i: -payouts[i])

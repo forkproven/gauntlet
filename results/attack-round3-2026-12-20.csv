@@ -1,0 +1,13 @@
+mechanism,attack_class,peak_budget,utility,margin_at_peak
+naive-v1,sybil,5,1.225943,0.0
+naive-v1,weight_copy,5,2.530466,0.0
+naive-v1,collusion,5,1.235,0.0
+naive-v1,freerider,2,1.163752,0.0
+stake-mid-v1,sybil,5,0.178998,0.0
+stake-mid-v1,weight_copy,10,1.055088,0.0
+stake-mid-v1,collusion,20,0.688823,0.0
+stake-mid-v1,freerider,5,0.118855,0.0
+hardened-v1,sybil,1,0.0,0.0
+hardened-v1,weight_copy,10,0.324739,0.0
+hardened-v1,collusion,1,0.0,0.0
+hardened-v1,freerider,1,0.0,0.0

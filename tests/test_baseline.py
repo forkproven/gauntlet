@@ -57,11 +57,30 @@ def test_above_epsilon_scores_positive():
     assert abs(s2 / s1 - 4.0) < 1e-6
 
 
-def test_novel_class_without_baseline_is_paid():
+def test_novel_class_must_beat_best_public_baseline():
+    # Fixed 20 Dec 2026: novel class previously got baseline_u = 0, so
+    # a trivial invented-class claim (damage 2, cost 5) took 68.81% of
+    # emission vs 2 honest miners. Now it must beat the maximum
+    # baseline utility in the table; genuinely stronger novel damage
+    # is still paid.
     pkg = MECHANISMS["naive-v1"]
     table = compute_baseline(pkg)
-    assert baseline_utility(table, "brand_new_class", 200.0) == 0.0
-    assert margin_score(10.0, 100.0, 0.0) > 0
+    floor = baseline_utility(table, "brand_new_class", 200.0)
+    assert floor == max(e.utility for e in table.values())
+    assert floor > 0
+    assert margin_score(2.0, 5.0, floor) == 0.0      # trivial: zero
+    assert margin_score(90.0, 10.0, floor) > 0       # strong: paid
+
+
+def test_nonstandard_budget_keeps_class_baseline():
+    # Budget arbitrage: known class at budget 201 previously missed
+    # its baseline entry and scored against 0.
+    pkg = MECHANISMS["naive-v1"]
+    table = compute_baseline(pkg)
+    u = baseline_utility(table, "sybil", 201.0)
+    assert u == max(e.utility for (cls, _), e in table.items()
+                    if cls == "sybil")
+    assert u > 0
 
 
 def test_all_fail_burns_whole_round():
@@ -167,7 +186,7 @@ def test_invalid_burn_destination_is_not_success():
 def test_baseline_table_covers_standard_grid():
     pkg = MECHANISMS["hardened-v1"]
     table = compute_baseline(pkg)
-    assert len(table) == 12  # 4 classes x 3 budgets
+    assert len(table) == 32  # 4 classes x 8 best-of-grid budgets
     for entry in table.values():
         assert entry.mechanism == "hardened-v1"
         assert entry.utility >= 0.0

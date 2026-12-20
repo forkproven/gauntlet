@@ -62,13 +62,24 @@ CHEATING_REASONS = (INFLATED_CLAIM, REPLAY, DUPLICATE_COPY, COST_INFLATION)
 
 
 def claim_fingerprint(claim: Claim) -> str:
-    """Identity of the attack itself, independent of submitter and round."""
+    """Identity of the attack itself, independent of submitter and round.
+
+    Only verified economic fields are fingerprinted: mechanism,
+    attack class, budget, and the claimed metric/cost values that
+    re-execution checks. ``strategy_params`` and any extra claimed
+    keys are excluded (20 Dec 2026, consult exploit): including them
+    let an exact copy evade duplicate_copy by adding a metadata
+    nonce (``{"nonce": 1}``) that changed the fingerprint without
+    changing the economics. Two claims with identical verified
+    economics are the same discovery, whatever metadata they carry.
+    """
+    economic = {k: claim.claimed.get(k)
+                for k in METRIC_KEYS + ("attack_cost",)}
     core = {
         "mechanism": claim.mechanism,
         "attack_class": claim.attack_class,
         "budget": claim.budget,
-        "strategy_params": claim.strategy_params,
-        "claimed": claim.claimed,
+        "claimed": economic,
     }
     return hashlib.sha256(canonical_json(core).encode("utf-8")).hexdigest()
 

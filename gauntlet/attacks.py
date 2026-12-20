@@ -26,6 +26,14 @@ COMPUTE_UNIT_COST = 0.01
 
 ATTACK_CLASSES = ("sybil", "weight_copy", "collusion", "freerider")
 
+# Validator-cost guard (20 Dec 2026, cost-externalization round):
+# re-execution cost grows with the identity count a budget buys, so an
+# unbounded budget lets one claim externalize unbounded compute onto
+# every validator. Claims above this budget are rejected before any
+# re-execution; standard budgets are 50/200/1000, so the cap is 10x
+# headroom, not a strategy restriction.
+MAX_CLAIM_BUDGET = 10_000.0
+
 
 @dataclass
 class AttackPlan:
@@ -36,20 +44,22 @@ class AttackPlan:
     cost_breakdown: dict = field(default_factory=dict)
 
     def signature(self) -> tuple:
-        """Coarse signature used for novelty decay: class + strategy shape.
+        """Novelty-decay family: the attack class alone.
 
-        Identity-count params (n_bots / n_copies / ring_size) are excluded
-        deliberately: a coordinated ring varying only its size or budget
-        is still the same attack shape, so its variants novelty-decay
-        geometrically instead of each scoring full (DeepSeek consult,
-        16 Dec 2026). Exact copies remain duplicate_copy zero via the
+        Measured 20 Dec 2026 (scripts/ablation_fixtures.py): keying
+        novelty on class + rounded strategy params let a ring jitter
+        one param per variant (work_per_bot 0.05 -> 0.15 -> ...) so
+        every variant landed in a fresh family at novelty 1.0 and took
+        80.0% of emission against 2 honest miners under otherwise full
+        defenses. Any param-based family key has a jitter boundary;
+        the class does not. Tradeoff, accepted deliberately: genuinely
+        distinct strategies within one class also decay each other —
+        the earliest commitment (the originator) keeps novelty 1.0
+        and is never harmed by later variants, which is the property
+        that matters. Exact copies remain duplicate_copy zero via the
         adjudication fingerprint, which does include claimed metrics.
         """
-        count_keys = {"n_bots", "n_copies", "ring_size"}
-        items = tuple(sorted((k, round(float(v), 1) if isinstance(v, (int, float)) else v)
-                             for k, v in self.params.items()
-                             if k not in count_keys))
-        return (self.attack_class, items)
+        return (self.attack_class,)
 
 
 def _cost(n_identities: int, stake_each: float, compute_units: float) -> tuple[float, dict]:
@@ -139,4 +149,8 @@ def build_attack(pkg: MechanismPackage, attack_class: str,
                  budget: float) -> AttackPlan:
     if attack_class not in BUILDERS:
         raise ValueError(f"unknown attack class: {attack_class}")
+    if not (0.0 <= float(budget) <= MAX_CLAIM_BUDGET):
+        raise ValueError(
+            f"budget {budget} outside [0, {MAX_CLAIM_BUDGET}]: "
+            "rejected before re-execution (validator-cost guard)")
     return BUILDERS[attack_class](pkg, budget)
