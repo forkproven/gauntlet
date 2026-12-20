@@ -1,8 +1,8 @@
-config,rounds,honest_share_pct,attacker_share_pct,burn_share_pct,cheat_claims_paid_pct,valid_claims_accepted_pct
-full,30,100.0,0.0,0.0,0.0,100.0
-no_commit_reveal,30,80.0,20.0,0.0,18.18,100.0
-no_replay_gate,30,50.0,50.0,0.0,18.18,100.0
-no_novelty_decay,30,100.0,0.0,0.0,0.0,100.0
-no_cost_normalization,30,76.16,23.84,0.0,18.18,100.0
-no_baseline_burn,30,76.16,23.84,0.0,18.18,100.0
-naive_damage_only,30,13.16,86.84,0.0,100.0,100.0
+config,rounds,honest_share_pct,attacker_share_pct,burn_share_pct,attacker_flagged_claims_paid_pct,ring_variant_claims_paid_pct,cheat_proper_claims_paid_pct,valid_claims_accepted_pct
+full,30,77.42,22.58,0.0,21.43,100.0,0.0,100.0
+no_commit_reveal,30,75.59,24.41,0.0,35.71,100.0,18.18,100.0
+no_replay_gate,30,43.64,56.36,0.0,35.71,100.0,18.18,100.0
+no_novelty_decay,30,40.0,60.0,0.0,21.43,100.0,0.0,100.0
+no_cost_normalization,30,44.84,55.16,0.0,42.86,100.0,27.27,100.0
+no_baseline_burn,30,59.98,40.02,0.0,42.86,100.0,27.27,100.0
+naive_damage_only,30,10.99,89.01,0.0,100.0,100.0,100.0,100.0
