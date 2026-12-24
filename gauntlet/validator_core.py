@@ -165,7 +165,10 @@ def champion_tail(per_claim: list[float], families: list[str],
     fam_total: dict[str, float] = {}
     fam_first: dict[str, int] = {}
     for i, (score, fam) in enumerate(zip(per_claim, families)):
-        if score > 0:
+        # Non-finite scores never enter family totals (fix round 4).
+        if isinstance(score, (int, float)) \
+                and not isinstance(score, bool) \
+                and math.isfinite(score) and score > 0:
             fam_total[fam] = fam_total.get(fam, 0.0) + score
             fam_first.setdefault(fam, i)
     if not fam_total:
@@ -175,7 +178,9 @@ def champion_tail(per_claim: list[float], families: list[str],
     tail_total = sum(v for f, v in fam_total.items() if f != champion)
     out = [0.0] * len(per_claim)
     for i, (score, fam) in enumerate(zip(per_claim, families)):
-        if score <= 0:
+        if not (isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and math.isfinite(score)) or score <= 0:
             continue
         if tail_total <= 0:
             out[i] = score / fam_total[champion]
@@ -352,6 +357,14 @@ def score_validator_round(
     for adj, final in zip(adjudications, per_claim_final):
         adj.paid = final > 0
 
+    # Final non-finite gate before weights/log serialisation
+    # (fix round 4): a non-finite weight is a scoring error that
+    # stops the round, never a value that reaches set_weights.
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
+               for v in list(weights.values()) + per_claim_final):
+        raise ValueError("non-finite weight/score computed; "
+                         "refusing to emit round weights")
     ledger_after_obj = ClaimLedger.from_dict(ledger_before)
     ledger_after_obj.absorb(adjudications, only_paid=True)
 

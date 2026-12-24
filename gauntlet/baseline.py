@@ -64,6 +64,8 @@ two independent validators reach identical verdicts.
 
 from __future__ import annotations
 
+import math
+
 import hashlib
 from dataclasses import dataclass
 
@@ -297,7 +299,16 @@ def margin(damage_pct: float, cost: float, baseline_u: float,
 
     Equal, worse, or within epsilon: exactly 0.0.
     """
+    # Non-finite guard BEFORE utility/baseline arithmetic (fix
+    # round 4): inf damage previously produced inf margin and
+    # NaN weights downstream. Any non-finite input scores zero.
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
+               for v in (damage_pct, cost, baseline_u, epsilon)):
+        return 0.0
     u = float(damage_pct) / max(float(cost), C_MIN)
+    if not math.isfinite(u):
+        return 0.0
     return max(0.0, u - float(baseline_u) - epsilon)
 
 
@@ -305,8 +316,13 @@ def margin_score(damage_pct: float, cost: float, baseline_u: float,
                  novelty_factor: float = 1.0,
                  epsilon: float = EPSILON) -> float:
     """Quadratic margin, novelty-decayed. Zero margin -> zero score."""
+    if not (isinstance(novelty_factor, (int, float))
+            and not isinstance(novelty_factor, bool)
+            and math.isfinite(novelty_factor)):
+        return 0.0
     m = margin(damage_pct, cost, baseline_u, epsilon)
-    return (m ** 2) * float(novelty_factor)
+    score = (m ** 2) * float(novelty_factor)
+    return score if math.isfinite(score) else 0.0
 
 
 @dataclass

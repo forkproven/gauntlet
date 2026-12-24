@@ -71,6 +71,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from dataclasses import dataclass, field
 
 from .claims import (METRIC_KEYS, Claim, Verification, canonical_json,
@@ -111,7 +112,12 @@ def _normalise_params(params) -> dict:
             out[str(key)] = {"__type__": "float",
                              "repr": str(value["__nonfinite__"])[:128]}
         elif is_finite_number(value):
-            out[str(key)] = float(value)
+            # Quantise to 9 decimal places and fold -0.0 to 0.0
+            # (fix round 4): representations that execute
+            # identically (2 vs 2.0, -0.0 vs 0.0, 0.15 vs
+            # 0.1500000001) fingerprint identically, while genuine
+            # near-copies (work 0.15 -> 0.1499) still differ.
+            out[str(key)] = round(float(value), 9) + 0.0
         elif isinstance(value, str):
             out[str(key)] = value[:128]
         else:
@@ -153,6 +159,17 @@ def claim_fingerprint(claim: Claim, pkg: MechanismPackage | None = None,
         params = getattr(claim, "strategy_params", None)
     core = {
         "mechanism": str(getattr(claim, "mechanism", "")),
+        # Full package, not just the name (fix round 4): seed,
+        # payout weights, stake/cost configuration and every other
+        # mechanism parameter are part of the attack's identity.
+        # The same params measured under a changed mechanism
+        # configuration are a new claim, and ownership earned under
+        # one configuration cannot block claims under another.
+        # (pkg=None fallback — malformed-claim fingerprinting only —
+        # keeps the name-only form; such claims never earn
+        # ownership because only paid valid claims are absorbed.)
+        "mechanism_package": (_normalise_params(pkg.to_dict())
+                              if pkg is not None else None),
         "attack_class": str(getattr(claim, "attack_class", "")),
         "executed_params": _normalise_params(params),
     }
@@ -189,6 +206,11 @@ class ClaimLedger:
     """
 
     owners: dict[str, str] = field(default_factory=dict)
+    # In-process guard so concurrent absorb/save from threads in
+    # one validator cannot interleave (fix round 4). Cross-process
+    # single-writer exclusion is the validator's ledger flock.
+    _lock: threading.Lock = field(default_factory=threading.Lock,
+                                  repr=False, compare=False)
 
     @property
     def prior_fingerprints(self) -> set[str]:
@@ -200,9 +222,12 @@ class ClaimLedger:
         so ownership is earned by beating the baseline, not by being
         first to submit a zero-margin library claim (which would
         otherwise label every later identical library claim replay)."""
-        for adj in adjudications:
-            if adj.ok and adj.miner_id and (adj.paid or not only_paid):
-                self.owners.setdefault(adj.fingerprint, adj.miner_id)
+        with self._lock:
+            for adj in adjudications:
+                if adj.ok and adj.miner_id \
+                        and (adj.paid or not only_paid):
+                    self.owners.setdefault(adj.fingerprint,
+                                           adj.miner_id)
 
     def to_dict(self) -> dict:
         return {"owners": {str(fp): str(self.owners[fp])
@@ -387,9 +412,26 @@ def adjudicate_round(pkg: MechanismPackage, claims: list[Claim],
     seen_this_round: set[str] = set()
     out: list[Adjudication] = []
     for claim, commitment in zip(claims, commitments):
-        adj = adjudicate_claim(pkg, claim, commitment, round_id,
-                               prior_owners=owners,
-                               round_fingerprints=seen_this_round)
+        try:
+            adj = adjudicate_claim(pkg, claim, commitment, round_id,
+                                   prior_owners=owners,
+                                   round_fingerprints=seen_this_round)
+        except Exception as e:  # noqa: BLE001
+            # Per-claim isolation (fix round 4): one claim that
+            # breaks adjudication in an unanticipated way zeroes
+            # itself with a recorded reason; it never crashes or
+            # skips the rest of the round/request batch.
+            miner_id = claim.miner_id \
+                if isinstance(getattr(claim, "miner_id", None), str) \
+                else repr(getattr(claim, "miner_id", ""))[:128]
+            adj = Adjudication(
+                False, INVALID_CLAIM,
+                f"adjudication error isolated per claim: {e!r}",
+                Verification(ok=False,
+                             reason="invalid claim: adjudication "
+                                    "error"),
+                claim_fingerprint(claim, pkg=pkg),
+                miner_id=miner_id)
         if adj.ok:
             seen_this_round.add(adj.fingerprint)
         out.append(adj)

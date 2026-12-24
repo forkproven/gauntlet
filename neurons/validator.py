@@ -32,9 +32,11 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, __file__.rsplit("/neurons/", 1)[0])
@@ -127,6 +129,224 @@ def process_reveal_batch(axons, responses, attack_class: str,
             "block": block, "timestamp": timestamp}))
 
 
+class PersistenceError(RuntimeError):
+    """Ledger/round-log persistence failed: the round must NOT pay.
+
+    Fix round 4 (24 Dec 2026, consult round 3 blocker G): before
+    this, a ledger save failure was printed and the validator went
+    on to set_weights on chain — miners were paid while the
+    fingerprint-ownership record vanished on restart. Persistence
+    is now fail-closed: any failure before set_weights aborts the
+    round and stops the process with a critical error."""
+
+
+def atomic_write_json(path: str, obj) -> None:
+    """Write JSON atomically (temp in same dir + fsync + rename +
+    best-effort dir fsync), strict JSON (allow_nan=False)."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".gauntlet-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def acquire_ledger_lock(ledger_path: str):
+    """Exclusive single-writer flock on ``<ledger_path>.lock``.
+
+    Held for the validator process lifetime (the returned fd must
+    stay open). A second validator pointed at the same ledger is
+    refused at startup instead of racing absorb/save and silently
+    overwriting ownership. Returns the lock fd."""
+    lock_path = os.path.abspath(ledger_path) + ".lock"
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise SystemExit(
+            f"claim ledger {os.path.abspath(ledger_path)} is already "
+            f"locked by another validator process ({lock_path}); "
+            "refusing to start a second writer on the same ledger")
+    return fd
+
+
+def _round_log_files(log_dir: str) -> list[str]:
+    if not log_dir or not os.path.isdir(log_dir):
+        return []
+    names = [n for n in os.listdir(log_dir)
+             if n.endswith(".json")
+             and not n.endswith(".weights.json")
+             and n != "claim-ledger.json"
+             and not n.startswith(".")]
+    paths = [os.path.join(log_dir, n) for n in names]
+    # Round ids are block-<n> live; mtime order is the write order
+    # and survives any naming scheme.
+    return sorted(paths, key=lambda p: (os.path.getmtime(p), p))
+
+
+def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
+                      log_dir: str, *,
+                      acknowledge_unreceipted: bool = False) -> dict:
+    """Verify ledger <-> round-log hash chain before scoring.
+
+    finalize_round writes (1) round log, (2) ledger, (3) weights,
+    (4) weights receipt. The log embeds ledger_before/after, so a
+    crash between steps is recoverable or detectable here:
+
+    - ledger == last log's ledger_after + receipt present: clean.
+    - ledger == last log's ledger_before: crash after log, before
+      ledger save; weights were provably never set (step 3 runs
+      only after step 2). Recover by persisting ledger_after.
+    - ledger == ledger_after but NO receipt: weights may or may
+      not have landed. Refuse to start until the operator checks
+      the chain and passes --acknowledge-unreceipted-round.
+    - ledger matches neither, or the log chain itself is broken
+      (log N ledger_before != log N-1 ledger_after, or embedded
+      ledger dicts do not hash to their stated hashes): refuse.
+    """
+    logs = []
+    for path in _round_log_files(log_dir):
+        try:
+            with open(path, encoding="utf-8") as f:
+                log = json.load(f)
+        except (OSError, ValueError) as e:
+            raise SystemExit(
+                f"round log {path} is unreadable/corrupt ({e}); "
+                "refusing to start until the operator inspects it")
+        if not isinstance(log, dict) \
+                or "ledger_before_hash" not in log \
+                or "ledger_after_hash" not in log:
+            continue  # not a validator round log; ignore
+        for side in ("before", "after"):
+            embedded = ClaimLedger.from_dict(
+                log.get(f"ledger_{side}")).ledger_hash()
+            if embedded != log[f"ledger_{side}_hash"]:
+                raise SystemExit(
+                    f"round log {path}: embedded ledger_{side} does "
+                    "not hash to ledger_"
+                    f"{side}_hash; refusing to start on a broken "
+                    "hash chain")
+        if logs and log["ledger_before_hash"] != \
+                logs[-1][1]["ledger_after_hash"]:
+            raise SystemExit(
+                f"round log chain broken at {path}: ledger_before_"
+                "hash != previous log ledger_after_hash; refusing "
+                "to start")
+        logs.append((path, log))
+    if not logs:
+        return {"reconcile": "no_round_logs",
+                "ledger_owners": len(ledger.owners),
+                "warning": ("non-empty ledger with no round logs to "
+                            "verify against" if ledger.owners
+                            else None)}
+    last_path, last = logs[-1]
+    current = ledger.ledger_hash()
+    if current == last["ledger_before_hash"] \
+            and current != last["ledger_after_hash"]:
+        recovered = ClaimLedger.from_dict(last["ledger_after"])
+        recovered.save(ledger_path)
+        if ClaimLedger.load(ledger_path).ledger_hash() != \
+                last["ledger_after_hash"]:
+            raise SystemExit(
+                "ledger recovery from round log did not verify; "
+                "refusing to start")
+        ledger.owners = recovered.owners
+        return {"reconcile": "recovered_ledger_from_log",
+                "round_id": last.get("round_id"),
+                "weights_were_set": False,
+                "ledger_owners": len(ledger.owners)}
+    if current == last["ledger_after_hash"]:
+        receipt = last_path[:-len(".json")] + ".weights.json"
+        if os.path.exists(receipt):
+            return {"reconcile": "clean",
+                    "round_id": last.get("round_id"),
+                    "ledger_owners": len(ledger.owners)}
+        if not acknowledge_unreceipted:
+            raise SystemExit(
+                f"last round {last.get('round_id')!r} persisted its "
+                "log+ledger but has no weights receipt "
+                f"({receipt}): set_weights may or may not have "
+                "landed before a crash. Check the chain, then "
+                "restart with --acknowledge-unreceipted-round. "
+                "Refusing to score on an unverified payment state")
+        return {"reconcile": "unreceipted_acknowledged",
+                "round_id": last.get("round_id"),
+                "ledger_owners": len(ledger.owners)}
+    raise SystemExit(
+        "claim ledger matches neither ledger_before nor "
+        f"ledger_after of last round log {last_path}; ownership "
+        "state has diverged — refusing to start until the "
+        "operator reconciles it explicitly")
+
+
+def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
+                   log_dir: str, round_id: str,
+                   set_weights_fn) -> dict:
+    """Persist-then-pay, fail-closed (fix round 4, blocker G).
+
+    Order: (1) round log atomically — it embeds ledger_before/
+    after, so it is the write-ahead record; (2) ledger absorb +
+    atomic save; (3) set_weights via callback; (4) weights
+    receipt. Any failure in (1)/(2) raises PersistenceError and
+    set_weights is NEVER called. A failure in (3)/(4) propagates:
+    log+ledger are already consistent, and startup reconciliation
+    detects the missing receipt instead of paying blind."""
+    log_path = None
+    if log_dir:
+        log_path = os.path.join(os.path.abspath(log_dir),
+                                f"{round_id}.json")
+        try:
+            atomic_write_json(log_path, result.log)
+        except (OSError, ValueError) as e:
+            raise PersistenceError(
+                f"round log write failed ({e}); weights NOT set") \
+                from e
+    ledger.absorb(result.adjudications, only_paid=True)
+    try:
+        ledger.save(ledger_path)
+    except OSError as e:
+        raise PersistenceError(
+            f"ledger save failed ({e}); weights NOT set — "
+            "ownership must persist before anyone is paid") from e
+    # Verify what is on disk is what we think we paid on.
+    if ClaimLedger.load(ledger_path).ledger_hash() != \
+            result.log["ledger_after_hash"]:
+        raise PersistenceError(
+            "persisted ledger does not match round log "
+            "ledger_after_hash; weights NOT set")
+    receipt = set_weights_fn(result.weights)
+    if log_path:
+        atomic_write_json(
+            log_path[:-len(".json")] + ".weights.json",
+            {"round_id": round_id,
+             "ledger_after_hash": result.log["ledger_after_hash"],
+             "weights": result.weights,
+             "set_weights_response": repr(receipt)[:512]})
+    return {"log_path": log_path, "ledger_path": ledger_path,
+            "weights_set": True}
+
+
 def mock_round(mechanism: str) -> None:
     pkg = MECHANISMS[mechanism]
     result = run_local_round(pkg, round_id="mock-1",
@@ -184,8 +404,14 @@ def live(args) -> None:
     _nw.get_external_ip = _primary_ip
     dendrite = bt.Dendrite(wallet=wallet)
     board = ScoreBoard()
-    ledger_path = (args.ledger_path
-                   or os.path.join(args.log_dir, "claim-ledger.json"))
+    # Absolute paths, resolved once at startup and printed: a cwd
+    # change can never silently point the validator at a different
+    # (empty) ledger and reset fingerprint ownership (fix round 4).
+    log_dir = os.path.abspath(args.log_dir) if args.log_dir else ""
+    ledger_path = os.path.abspath(
+        args.ledger_path
+        or os.path.join(log_dir or ".", "claim-ledger.json"))
+    _ledger_lock_fd = acquire_ledger_lock(ledger_path)  # noqa: F841
     try:
         ledger = ClaimLedger.load(ledger_path)
     except (OSError, ValueError) as e:
@@ -193,8 +419,14 @@ def live(args) -> None:
             f"claim ledger at {ledger_path} is unreadable/corrupt "
             f"({e}); refusing to start with reset fingerprint "
             f"ownership — fix or move the file explicitly")
+    reconcile = reconcile_startup(
+        ledger, ledger_path, log_dir,
+        acknowledge_unreceipted=args.acknowledge_unreceipted_round)
     print(json.dumps({"ledger_path": ledger_path,
-                      "ledger_owners": len(ledger.owners)}),
+                      "log_dir": log_dir,
+                      "ledger_lock": ledger_path + ".lock",
+                      "ledger_owners": len(ledger.owners),
+                      **reconcile}),
           flush=True)
     pkg = MechanismPackage.from_dict(MECHANISMS[args.mechanism].to_dict())
 
@@ -291,23 +523,7 @@ def live(args) -> None:
                           flush=True)
                     time.sleep(60)
                     continue
-                ledger.absorb(result.adjudications, only_paid=True)
-                try:
-                    ledger.save(ledger_path)
-                except OSError as e:
-                    # Ownership durability failed: say so loudly, keep
-                    # scoring (in-memory ledger still correct this run).
-                    print(json.dumps({
-                        "round": round_id,
-                        "ledger_save_error": repr(e),
-                        "ledger_path": ledger_path}), flush=True)
                 weights = result.weights
-                if args.log_dir:
-                    os.makedirs(args.log_dir, exist_ok=True)
-                    with open(os.path.join(
-                            args.log_dir, f"{round_id}.json"), "w") as f:
-                        json.dump(result.log, f, indent=2,
-                                  allow_nan=False)
                 print(json.dumps({
                     "round": round_id, "claims": len(claims),
                     "verified": sum(1 for a in result.adjudications
@@ -325,20 +541,55 @@ def live(args) -> None:
                     if m in metagraph.hotkeys and weight > 0:
                         uids.append(metagraph.hotkeys.index(m))
                         w.append(weight)
-                if uids:
-                    try:
-                        resp = subtensor.set_weights(
-                            wallet=wallet, netuid=args.netuid,
-                            uids=uids, weights=w, wait_for_inclusion=False)
-                        print(json.dumps({
-                            "round": round_id, "set_weights_uids": uids,
-                            "set_weights": w,
-                            "response": repr(resp),
-                        }), flush=True)
-                    except Exception as e:  # noqa: BLE001
-                        print(json.dumps({
-                            "round": round_id, "set_weights_error": str(e),
-                        }), flush=True)
+
+                def _set_weights(_weights, _uids=uids, _w=w):
+                    if not _uids:
+                        return "no payable uids; nothing set"
+                    resp = subtensor.set_weights(
+                        wallet=wallet, netuid=args.netuid,
+                        uids=_uids, weights=_w,
+                        wait_for_inclusion=False)
+                    if getattr(resp, "success", True) is False:
+                        raise RuntimeError(
+                            f"set_weights rejected: {resp!r}")
+                    print(json.dumps({
+                        "round": round_id, "set_weights_uids": _uids,
+                        "set_weights": _w,
+                        "response": repr(resp),
+                    }), flush=True)
+                    return resp
+
+                # Fail-closed persist-then-pay (fix round 4): round
+                # log -> ledger -> set_weights -> receipt. A
+                # persistence failure stops the process BEFORE any
+                # weight is set; it never prints-and-pays.
+                try:
+                    finalize_round(result, ledger, ledger_path,
+                                   log_dir, round_id, _set_weights)
+                except PersistenceError as e:
+                    print(json.dumps({
+                        "round": round_id,
+                        "critical_persistence_error": str(e),
+                        "ledger_path": ledger_path,
+                        "weights_set": False,
+                        "action": "validator stopping; fix "
+                                  "persistence, restart reconciles "
+                                  "log/ledger before scoring",
+                    }), flush=True)
+                    raise SystemExit(3) from e
+                except Exception as e:  # noqa: BLE001
+                    # set_weights/receipt failed AFTER log+ledger
+                    # persisted: stop; startup reconciliation will
+                    # refuse until the operator verifies the chain
+                    # (--acknowledge-unreceipted-round).
+                    print(json.dumps({
+                        "round": round_id,
+                        "critical_set_weights_error": str(e),
+                        "weights_set": "unknown",
+                        "action": "validator stopping; verify "
+                                  "on-chain weights before restart",
+                    }), flush=True)
+                    raise SystemExit(4) from e
             else:
                 # No revealed claims: set NO weights (previous weights
                 # stand). Burn vector only after a scored round where
@@ -377,6 +628,13 @@ def main() -> None:
                     help="persistent replay-ledger file (atomic save "
                          "after every scored round, loaded at "
                          "startup); default <log-dir>/claim-ledger.json")
+    ap.add_argument("--acknowledge-unreceipted-round",
+                    action="store_true",
+                    help="operator acknowledgement that the last "
+                         "round's set_weights outcome was verified "
+                         "on chain after a crash left log+ledger "
+                         "persisted without a weights receipt; "
+                         "without it startup refuses to score")
     args = ap.parse_args()
     if args.mock or args.netuid is None:
         mock_round(args.mechanism)

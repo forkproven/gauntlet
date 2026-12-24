@@ -122,14 +122,20 @@ Optional env:
    `invalid_claim` = zero with reason; all claimed metrics are
    required finite numbers), scores margin over the baseline grid,
    novelty ×0.5 per prior verified claim in the family, family
-   cap, champion/tail 70/30 across independent families, burn if
+   cap, champion/tail 70/30 across independent positive
+   families (single positive family: 100%), burn if
    scored claims exist and none beats the grid (a round with no
    revealed claims sets no weights). Identical claims (same
    executed-parameter fingerprint; budget/claimed numbers do not
    distinguish them) pay once to the `SHA256(round_nonce|hotkey)`
    tie-break winner — not the lowest UID, not batch position.
    Single-validator ordering: another validator with a different
-   nonce may pick a different identical-claim winner.
+   nonce may pick a different identical-claim winner. The nonce
+   is sent to miners before commitment (salts derive from it),
+   so a miner with many hotkeys can compute the tie-break per
+   hotkey and choose which one submits/reveals — disclosed
+   boundary, roadmap is hash(nonce)-first + reveal-or-forfeit +
+   shared validator nonce, not implemented today.
 5. First hotkey paid for a fingerprint owns it (ledger persists on
    the validator's disk across restarts): you may resubmit the
    same standing strategy in later rounds and keep earning;
@@ -143,7 +149,8 @@ Commitments are not published on-chain and no commit window is
 chain-enforced today; receipt sequence is validator-local audit
 metadata and does not decide identical claims (nonce tie-break
 above). Anti-collusion depends on an honest validator re-executing
-and publishing its log; Yuma sees only weights+stake. Keep the
+and publishing its log, bounded by single-validator ordering
+and no shared nonce today; Yuma sees only weights+stake. Keep the
 miner process up between commit and reveal — unrevealed claims
 live in memory. Live rounds are 0/5 (current build): this guide is
 onboarding for the first external-miner rounds, not evidence they
