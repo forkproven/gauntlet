@@ -57,6 +57,7 @@ COST_INFLATION = "cost_inflation"
 COMMITMENT_MISMATCH = "commitment_mismatch"
 MECHANISM_MISMATCH = "mechanism_mismatch"
 METRIC_MISMATCH = "metric_mismatch"
+INVALID_STRATEGY_PARAMS = "invalid_strategy_params"
 
 CHEATING_REASONS = (INFLATED_CLAIM, REPLAY, DUPLICATE_COPY, COST_INFLATION)
 
@@ -165,6 +166,9 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
                             verif, fingerprint)
     if verif.reason == "mechanism mismatch":
         return Adjudication(False, MECHANISM_MISMATCH, verif.reason,
+                            verif, fingerprint)
+    if verif.reason.startswith("invalid strategy_params"):
+        return Adjudication(False, INVALID_STRATEGY_PARAMS, verif.reason,
                             verif, fingerprint)
     if not verif.ok:
         reason, detail = _classify_mismatch(claim, verif)

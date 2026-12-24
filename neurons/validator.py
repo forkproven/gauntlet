@@ -3,9 +3,14 @@
 
 Broadcasts the round's target package, collects commitments, then reveals,
 **re-executes every revealed claim in the deterministic harness**, and sets
-on-chain weights proportional to verified damage-per-cost with novelty
-decay. A claim that does not reproduce gets zero weight — the validator
+on-chain weights from the validator core (``gauntlet.validator_core``):
+margin over the multi-seed public baseline, novelty decay x0.5, family
+saturation cap, champion/tail 70/30 across independent families, burn
+when nothing beats the baseline. A claim that does not reproduce — or
+only matches the public library — gets zero weight. The validator
 never votes on plausibility, it re-runs the attack and reads the numbers.
+Each round's recomputable log is written to --log-dir (verify with
+``python3 scripts/verify_round.py <log>``).
 
 Modes:
   --mock   run the full round loop locally with no chain (demo / CI).
@@ -17,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -35,8 +41,13 @@ def mock_round(mechanism: str) -> None:
         "mechanism": mechanism,
         "claims_verified": sum(1 for v in result.verifications if v.ok),
         "claims_failed": len(failed),
+        "burn": result.validator.burn if result.validator else None,
+        "champion_family": (result.validator.champion_family
+                            if result.validator else None),
         "weights": result.weights,
         "grade": result.grade,
+        "note": "library-default claims earn zero margin; a "
+                "library-only round burns by design",
     }, indent=2))
 
 
@@ -44,11 +55,12 @@ def live(args) -> None:
     import bittensor as bt
     from gauntlet.netfix import maybe_apply_from_env
     maybe_apply_from_env()
-    from gauntlet.adjudication import (ClaimLedger, adjudicate_round,
-                                       score_adjudicated)
+    from gauntlet.adjudication import ClaimLedger
     from gauntlet.claims import Claim
     from gauntlet.mechanisms import MechanismPackage
-    from gauntlet.scoring import ScoreBoard, weight_vector
+    from gauntlet.scoring import ScoreBoard
+    from gauntlet.validator_core import (commitment_key,
+                                         score_validator_round)
 
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
     subtensor = bt.Subtensor(network=args.network)
@@ -97,15 +109,17 @@ def live(args) -> None:
         budgets = [50.0, 200.0, 1000.0]
         axons = [metagraph.axons[uid] for uid in range(len(metagraph.axons))
                  if metagraph.axons[uid].is_serving]
-        # Same-host loopback routing: miner and validator run on this one VM
-        # and the axon serves on the host's interface IP (chain rejects
-        # 127.0.0.1 at serve time), but this environment's network sandbox
-        # blocks non-loopback TCP from our own processes, so queries to the
-        # advertised interface IP never arrive. Rewrite the *local copy* of
-        # the axon endpoint to 127.0.0.1:same-port — same axon server, same
-        # hotkey, on-chain record untouched.
-        for ax in axons:
-            ax.ip = "127.0.0.1"
+        # Axon endpoints are queried at their advertised IP by default,
+        # so external miners are reachable. Same-host deployments on a
+        # sandbox that blocks non-loopback TCP to its own interface IP
+        # may opt in to loopback rewriting with --loopback-axons (or
+        # GAUNTLET_LOOPBACK_AXONS=1): the *local copy* of the endpoint
+        # becomes 127.0.0.1:same-port, on-chain record untouched. Never
+        # enable it when external miners should be queried — it would
+        # point their endpoints at this host.
+        if args.loopback_axons:
+            for ax in axons:
+                ax.ip = "127.0.0.1"
         if axons:
             dendrite.query(axons, RoundTarget(
                 round_id=round_id,
@@ -116,50 +130,77 @@ def live(args) -> None:
                     commits = dendrite.query(axons, AttackCommit(
                         round_id=round_id, attack_class=attack_class,
                         budget=budget), deserialize=False)
-                    for resp in commits or []:
+                    for ax, resp in zip(axons, commits or []):
                         if getattr(resp, "commitment", ""):
-                            commitments[(resp.attack_class, resp.budget)] = \
-                                resp.commitment
-            claims, sigs, claim_commitments = [], [], []
-            from gauntlet.claims import execute_claim
+                            commitments[commitment_key(
+                                ax.hotkey, resp.attack_class,
+                                resp.budget)] = resp.commitment
+            claims, claim_commitments = [], []
             for attack_class in ATTACK_CLASSES:
                 for budget in budgets:
                     reveals = dendrite.query(axons, AttackReveal(
                         round_id=round_id, attack_class=attack_class,
                         budget=budget), deserialize=False)
-                    for resp in reveals or []:
+                    for ax, resp in zip(axons, reveals or []):
                         if not getattr(resp, "claim_json", ""):
                             continue
-                        core = json.loads(resp.claim_json)
-                        claim = Claim(salt=resp.salt, **core)
-                        key = (claim.attack_class, claim.budget)
-                        _, info = execute_claim(pkg, claim.attack_class,
-                                                claim.budget)
+                        try:
+                            core = json.loads(resp.claim_json)
+                            claim = Claim(salt=resp.salt, **core)
+                        except (ValueError, TypeError, KeyError):
+                            continue  # malformed reveal: zero, no crash
+                        # A reveal must belong to the axon hotkey that
+                        # committed it; impersonation earns nothing.
+                        if claim.miner_id != ax.hotkey:
+                            continue
+                        key = commitment_key(ax.hotkey,
+                                             claim.attack_class,
+                                             claim.budget)
                         claims.append(claim)
                         claim_commitments.append(commitments.get(key, ""))
-                        sigs.append(info["signature"])
             if claims:
-                # Valid exploits score positive; zero only for cheating
-                # claims, each with its recorded adjudication reason.
-                adjudications = adjudicate_round(
-                    pkg, claims, claim_commitments, round_id, ledger=ledger)
-                ledger.absorb(adjudications)
-                verifs = [a.verification for a in adjudications]
-                scored = score_adjudicated(claims, adjudications, sigs)
-                miner_ids = list({c.miner_id for c in claims})
-                weights = weight_vector(scored, miner_ids)
+                miner_ids = sorted({c.miner_id for c in claims})
+                burn_uid = args.burn_hotkey or ""
+                try:
+                    result = score_validator_round(
+                        pkg, claims, claim_commitments, round_id,
+                        miner_ids=miner_ids, burn_uid=burn_uid,
+                        ledger=ledger,
+                        validator_hotkey=wallet.hotkey.ss58_address,
+                        block=subtensor.block,
+                        timestamp=time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        valid_uids=set(metagraph.hotkeys))
+                except ValueError as e:
+                    # e.g. burn required but no valid burn destination:
+                    # an error, never a silent all-zero weight vector.
+                    print(json.dumps({"round": round_id,
+                                      "scoring_error": str(e)}),
+                          flush=True)
+                    time.sleep(60)
+                    continue
+                ledger.absorb(result.adjudications)
+                weights = result.weights
+                if args.log_dir:
+                    os.makedirs(args.log_dir, exist_ok=True)
+                    with open(os.path.join(
+                            args.log_dir, f"{round_id}.json"), "w") as f:
+                        json.dump(result.log, f, indent=2)
                 print(json.dumps({
                     "round": round_id, "claims": len(claims),
-                    "verified": sum(1 for v in verifs if v.ok),
+                    "verified": sum(1 for a in result.adjudications
+                                    if a.ok),
                     "adjudication_reasons": [a.reason
-                                             for a in adjudications],
-                    "scores": [s.score for s in scored],
+                                             for a in result.adjudications],
+                    "burn": result.burn,
+                    "champion_family": result.champion_family,
+                    "baseline_hash": result.baseline_hash,
                     "weights": weights,
                 }), flush=True)
                 board.update({m: weights.get(m, 0.0) for m in miner_ids})
                 uids, w = [], []
                 for m, weight in weights.items():
-                    if m in metagraph.hotkeys:
+                    if m in metagraph.hotkeys and weight > 0:
                         uids.append(metagraph.hotkeys.index(m))
                         w.append(weight)
                 if uids:
@@ -193,6 +234,18 @@ def main() -> None:
     ap.add_argument("--netuid", type=int, default=None)
     ap.add_argument("--wallet_name", default="gauntlet")
     ap.add_argument("--wallet_hotkey", default="validator1")
+    ap.add_argument("--burn-hotkey",
+                    default=os.environ.get("GAUNTLET_BURN_HOTKEY", ""),
+                    help="registered hotkey receiving 100%% weight on a "
+                         "burn round (required live; burn without a "
+                         "valid destination is an error, not zero)")
+    ap.add_argument("--loopback-axons", action="store_true",
+                    default=os.environ.get("GAUNTLET_LOOPBACK_AXONS")
+                    == "1",
+                    help="rewrite axon endpoints to 127.0.0.1 (same-host "
+                         "sandbox only; breaks external miners)")
+    ap.add_argument("--log-dir", default="results/round-logs",
+                    help="write recomputable round logs here")
     args = ap.parse_args()
     if args.mock or args.netuid is None:
         mock_round(args.mechanism)

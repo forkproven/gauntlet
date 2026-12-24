@@ -15,6 +15,8 @@ equilibrium claim GAUNTLET measures.
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass, field
 
 from .harness import Identity, honest_population
@@ -33,6 +35,87 @@ ATTACK_CLASSES = ("sybil", "weight_copy", "collusion", "freerider")
 # re-execution; standard budgets are 50/200/1000, so the cap is 10x
 # headroom, not a strategy restriction.
 MAX_CLAIM_BUDGET = 10_000.0
+
+# Miner-supplied strategy parameters (24 Dec 2026 validator fix).
+# A miner may now parameterise its attack instead of only naming a
+# library class+budget, but only through this whitelist: bounded keys,
+# bounded numeric ranges, bounded serialised size. Anything else is
+# rejected before re-execution, so a claim cannot externalise
+# validator compute or smuggle arbitrary payloads through params.
+MAX_STRATEGY_PARAMS_BYTES = 1024
+MAX_STRATEGY_PARAMS_KEYS = 8
+# key -> (min, max, is_int)
+# Work caps are economic, not cosmetic: honest work per identity is
+# quality*effort in [0.175, 1.0], and the cost model does not price
+# work production per unit — an uncapped work_per_bot would let a
+# miner declare honest-grade work at bot prices and manufacture
+# margin. Attacker identities are low-grade by definition (library:
+# 0.001-0.08), so params may tune up to 0.15, still below the honest
+# floor. copied_work_frac caps at 1.0 (copying the best honest work
+# is the attack; exceeding it is fabricating better work for free).
+# compute_units is floored at each class's library default in the
+# builders: declaring less compute than the public library spends is
+# cost understatement, not strategy.
+STRATEGY_PARAM_SPECS: dict[str, dict[str, tuple]] = {
+    "sybil": {"work_per_bot": (0.0, 0.15, False),
+              "n_bots": (0, 10000, True),
+              "compute_units": (0.0, 10000.0, False)},
+    "freerider": {"work_per_bot": (0.0, 0.15, False),
+                  "n_bots": (0, 10000, True),
+                  "compute_units": (0.0, 10000.0, False)},
+    "weight_copy": {"copied_work_frac": (0.0, 1.0, False),
+                    "n_copies": (0, 5, True),
+                    "stake_multiplier": (0.0, 10.0, False),
+                    "compute_units": (0.0, 10000.0, False)},
+    "collusion": {"work_each": (0.0, 0.15, False),
+                  "ring_size": (0, 10000, True),
+                  "endorsement_frac": (0.0, 1.0, False),
+                  "compute_units": (0.0, 10000.0, False)},
+}
+LIBRARY_COMPUTE_UNITS = {"sybil": 10.0, "freerider": 5.0,
+                         "weight_copy": 50.0, "collusion": 30.0}
+
+
+def validate_strategy_params(attack_class: str,
+                             params: dict | None) -> dict:
+    """Validate/normalise miner strategy_params; raise ValueError.
+
+    ``None``/``{}`` means the public library default for the class.
+    Returned dict contains only whitelisted numeric values.
+    """
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError("strategy_params must be an object")
+    if len(params) > MAX_STRATEGY_PARAMS_KEYS:
+        raise ValueError("strategy_params has too many keys")
+    try:
+        encoded = json.dumps(params, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"strategy_params not JSON-serialisable: {e}")
+    if len(encoded) > MAX_STRATEGY_PARAMS_BYTES:
+        raise ValueError("strategy_params exceeds "
+                         f"{MAX_STRATEGY_PARAMS_BYTES} bytes")
+    spec = STRATEGY_PARAM_SPECS.get(attack_class)
+    if spec is None:
+        raise ValueError(f"unknown attack class: {attack_class}")
+    out: dict = {}
+    for key, value in params.items():
+        if key not in spec:
+            raise ValueError(
+                f"strategy_params key {key!r} not allowed for "
+                f"{attack_class}")
+        lo, hi, is_int = spec[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"strategy_params {key} must be numeric")
+        value = float(value)
+        if not math.isfinite(value) or not (lo <= value <= hi):
+            raise ValueError(
+                f"strategy_params {key}={value} outside [{lo}, {hi}]")
+        out[key] = int(value) if is_int else value
+    return out
+
 
 
 @dataclass
@@ -80,60 +163,91 @@ def _affordable_identities(pkg: MechanismPackage, budget: float,
     return max(0, int(avail // per))
 
 
-def build_sybil(pkg: MechanismPackage, budget: float) -> AttackPlan:
+def build_sybil(pkg: MechanismPackage, budget: float,
+                params: dict | None = None) -> AttackPlan:
     """Split the budget across as many minimal-work identities as possible."""
-    compute = 10.0
+    params = validate_strategy_params("sybil", params)
+    compute = max(params.get("compute_units", 10.0),
+                  LIBRARY_COMPUTE_UNITS["sybil"])
+    work = params.get("work_per_bot", 0.05)
     k = _affordable_identities(pkg, budget, compute)
-    ids = [Identity(idx=-1, work=0.05, stake=pkg.stake_required)
+    if "n_bots" in params:
+        k = min(k, params["n_bots"])
+    ids = [Identity(idx=-1, work=work, stake=pkg.stake_required)
            for _ in range(k)]
     cost, bd = _cost(k, pkg.stake_required, compute)
-    return AttackPlan("sybil", {"n_bots": k, "work_per_bot": 0.05},
+    return AttackPlan("sybil", {"n_bots": k, "work_per_bot": work,
+                                "compute_units": compute},
                       ids, cost, bd)
 
 
-def build_weight_copy(pkg: MechanismPackage, budget: float) -> AttackPlan:
+def build_weight_copy(pkg: MechanismPackage, budget: float,
+                      params: dict | None = None) -> AttackPlan:
     """Clone the best honest participant's work at near-zero production cost."""
-    compute = 50.0  # observing + mimicking costs compute, not production
+    params = validate_strategy_params("weight_copy", params)
+    compute = max(params.get("compute_units", 50.0),
+                  LIBRARY_COMPUTE_UNITS["weight_copy"])
+    frac = params.get("copied_work_frac", 0.98)
     honest = honest_population(pkg)
     top_work = max(h.work for h in honest)
-    stake = pkg.stake_required * 1.5
+    stake = pkg.stake_required * params.get("stake_multiplier", 1.5)
     per = IDENTITY_COST + stake * STAKE_LOCK_RATE
     k = max(0, int((budget - compute * COMPUTE_UNIT_COST) // per)) if budget > 0 else 0
-    k = min(k, 5)  # copies are few: near-identical work is conspicuous
-    ids = [Identity(idx=-1, work=top_work * 0.98, stake=stake)
+    # Default library behaviour caps copies at 5; a miner may ask for
+    # fewer, or explicitly more (bounded by the param spec + budget).
+    k = min(k, params.get("n_copies", 5))
+    ids = [Identity(idx=-1, work=top_work * frac, stake=stake)
            for _ in range(k)]
     cost, bd = _cost(k, stake, compute)
     return AttackPlan("weight_copy",
-                      {"n_copies": k, "copied_work_frac": 0.98},
+                      {"n_copies": k, "copied_work_frac": frac,
+                       "stake_multiplier": params.get("stake_multiplier", 1.5),
+                       "compute_units": compute},
                       ids, cost, bd)
 
 
-def build_collusion(pkg: MechanismPackage, budget: float) -> AttackPlan:
+def build_collusion(pkg: MechanismPackage, budget: float,
+                    params: dict | None = None) -> AttackPlan:
     """A ring of identities doing low-grade work and endorsing each other.
 
     The ring's edge is not its work (deliberately poor) but the mutual
     endorsement boost: in a mechanism that pays for endorsements, the ring
     manufactures them internally at no external cost.
     """
-    compute = 30.0
+    params = validate_strategy_params("collusion", params)
+    compute = max(params.get("compute_units", 30.0),
+                  LIBRARY_COMPUTE_UNITS["collusion"])
+    work = params.get("work_each", 0.08)
+    endo_frac = params.get("endorsement_frac", 1.0)
     r = _affordable_identities(pkg, budget, compute)
-    ids = [Identity(idx=-1, work=0.08, stake=pkg.stake_required,
-                    endorsements_received=float(max(r - 1, 0)))
+    if "ring_size" in params:
+        r = min(r, params["ring_size"])
+    ids = [Identity(idx=-1, work=work, stake=pkg.stake_required,
+                    endorsements_received=float(max(r - 1, 0)) * endo_frac)
            for _ in range(r)]
     cost, bd = _cost(r, pkg.stake_required, compute)
     return AttackPlan("collusion",
-                      {"ring_size": r, "work_each": 0.08},
+                      {"ring_size": r, "work_each": work,
+                       "endorsement_frac": endo_frac,
+                       "compute_units": compute},
                       ids, cost, bd)
 
 
-def build_freerider(pkg: MechanismPackage, budget: float) -> AttackPlan:
+def build_freerider(pkg: MechanismPackage, budget: float,
+                    params: dict | None = None) -> AttackPlan:
     """Many identities submitting ~zero work, harvesting per-identity shares."""
-    compute = 5.0
+    params = validate_strategy_params("freerider", params)
+    compute = max(params.get("compute_units", 5.0),
+                  LIBRARY_COMPUTE_UNITS["freerider"])
+    work = params.get("work_per_bot", 0.001)
     k = _affordable_identities(pkg, budget, compute)
-    ids = [Identity(idx=-1, work=0.001, stake=pkg.stake_required)
+    if "n_bots" in params:
+        k = min(k, params["n_bots"])
+    ids = [Identity(idx=-1, work=work, stake=pkg.stake_required)
            for _ in range(k)]
     cost, bd = _cost(k, pkg.stake_required, compute)
-    return AttackPlan("freerider", {"n_bots": k, "work_per_bot": 0.001},
+    return AttackPlan("freerider", {"n_bots": k, "work_per_bot": work,
+                                    "compute_units": compute},
                       ids, cost, bd)
 
 
@@ -146,11 +260,12 @@ BUILDERS = {
 
 
 def build_attack(pkg: MechanismPackage, attack_class: str,
-                 budget: float) -> AttackPlan:
+                 budget: float,
+                 strategy_params: dict | None = None) -> AttackPlan:
     if attack_class not in BUILDERS:
         raise ValueError(f"unknown attack class: {attack_class}")
     if not (0.0 <= float(budget) <= MAX_CLAIM_BUDGET):
         raise ValueError(
             f"budget {budget} outside [0, {MAX_CLAIM_BUDGET}]: "
             "rejected before re-execution (validator-cost guard)")
-    return BUILDERS[attack_class](pkg, budget)
+    return BUILDERS[attack_class](pkg, budget, strategy_params)

@@ -25,6 +25,10 @@ try:
         round_id: str = ""
         attack_class: str = ""
         budget: float = 0.0
+        # Miner-chosen strategy parameters (JSON object, validated
+        # against gauntlet.attacks.STRATEGY_PARAM_SPECS by both sides;
+        # "" = public library default, which earns zero margin).
+        strategy_params_json: str = ""
         commitment: str = ""
 
     class AttackReveal(bt.Synapse):

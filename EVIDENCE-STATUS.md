@@ -1,4 +1,4 @@
-# GAUNTLET evidence status — 20 Dec 2026
+# GAUNTLET evidence status — 24 Dec 2026
 
 Every claim labelled: **VERIFIED LIVE** (current chain evidence),
 **VERIFIED LOCAL** (reproducible from this repo), **HISTORICAL**
@@ -11,7 +11,10 @@ Checkpoint #2 report may carry a stronger label than it has here.
 | Subnet NetUID 688 exists on Bittensor testnet, miner1 UID 1, validator1 UID 2 | HISTORICAL (8 Dec) | Created block 8,611,008; `CHECKLIST-SUBMIT.md` |
 | Owner weights committed/revealed and effective on-chain (`Weights[688] = [(0, [(1, 65535)])]`, miner1 incentive/consensus 65535) | HISTORICAL (8 Dec, blocks 8,615,398–8,616,920) | README "Live status"; chain storage + consensus outputs |
 | Current-build (adjudication + baseline/burn) live rounds on NetUID 688, 2 validator rows | **BLOCKED** — 0/3 rounds run | 16/17/19 Dec TLS timeouts; 20 Dec probe reached block 8,699,164, P0 connected block 8,699,184 and read hyperparams (tempo 360, commit-reveal weights enabled, min_allowed_weights 1, immunity 5000, weights_rate_limit 100, max_validators 64, subnet_is_active False), then tunnel died; stake skipped, move failed, no funds moved, retry 20/20 timeout. Do not claim live for the current build |
-| Deterministic harness, commit–reveal, validator re-execution (max relative error 0.0) | VERIFIED LOCAL | `tests/` — 66/66 passing, 0 failed, 0 skipped (re-run 20 Dec) |
+| Deterministic harness, commit–reveal, validator re-execution (max relative error 0.0) | VERIFIED LOCAL | `tests/` — 88/88 passing, 0 failed, 0 skipped (re-run 24 Dec; 66 pre-fix + 22 validator-core) |
+| Validator mechanism wired into live path: margin over multi-seed baseline + novelty ×0.5 + family cap + champion/tail 70/30 + burn in `gauntlet/validator_core.py`, used by `neurons/validator.py`, `scripts/p0_live_rounds.py`, local round; miner `strategy_params` whitelisted/bounded (work ≤0.15, copied frac ≤1.0, compute floored at library default); commitments keyed per hotkey; axon loopback opt-in only; recomputable round log + `scripts/verify_round.py` MATCH/tamper tests | VERIFIED LOCAL (24 Dec) — **not** live | `tests/test_validator_core.py` (22 tests); library-only round burns, tuned params paid, champion/tail 0.70/0.30 measured |
+| Ring originator capture re-measured after fix: same-family ring-commits-first fixture unchanged 90.32% (family cap scales proportionally; no independent tail family — identical first claims indistinguishable from first discovery); honest miners in an independent family: ring tail-capped at 30.00%, honest champion 70.00% | VERIFIED LOCAL simulation (24 Dec) | `tests/test_validator_core.py::test_ring_capture_*` |
+| Activation gate: `subnet_is_active=False`, `SubtokenEnabled[688]=False`, `StartCallDelay=0`, registered block 8,611,008, owner coldkey `5CGAX6nm8KyFs93djx1R8cYQ3uEMoHDHzKG9Cda53bQZgBQt` balance τ0.010664127 | VERIFIED LIVE read-only (24 Dec, block 8,729,199–8,729,202) | SDK `is_subnet_active(688)=False` + storage reads via proxy relay; docs bittensor.com subnet-is-active: owner one-shot `start-call`, staking closed (`SubtokenDisabled`) + no emissions until it fires. **Not executed** — owner coldkey transaction, separate decision |
 | Adjudication semantics: valid exploit positive; inflated / replay / duplicate-copy / cost-inflation zero with distinct reasons | VERIFIED LOCAL | `gauntlet/adjudication.py`, `tests/test_adjudication.py` |
 | Baseline attacker + margin-over-baseline + dedupe + burn rule (equal/worse/within-epsilon = 0, above epsilon positive, all-fail = burn, identical paid once to earliest commitment, invalid burn destination = error) | VERIFIED LOCAL (17 Dec) | `gauntlet/baseline.py`, `tests/test_baseline.py` (13 tests) |
 | Defense ablation v2: full honest 77.42% / attacker 22.58% (all of it 3 valid near-duplicate ring variants, novelty-decayed; cheat claims proper earn 0); no-novelty attacker 60.0%, no-cost-normalization 55.16%, naive damage-only 89.01% | VERIFIED LOCAL simulation (17 Dec) — **not** a live result | `scripts/ablation.py`, `results/ablation-2026-12-17.csv`, `tests/test_ablation.py` |
@@ -35,5 +38,6 @@ python3 scripts/ablation.py results/ablation-2026-12-17.csv
 python3 scripts/attack_round2.py results/attack-round2-2026-12-20.csv
 python3 scripts/benchmark.py results/benchmark-2026-12-20.csv
 python3 scripts/attack_round3.py results/attack-round3-2026-12-20.csv
-python3 -m pytest tests/               # 66 tests
+python3 -m pytest tests/               # 88 tests
+python3 scripts/verify_round.py <round-log.json>   # recompute a published round
 ```

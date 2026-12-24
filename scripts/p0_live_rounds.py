@@ -38,12 +38,12 @@ import time
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 
-from gauntlet.adjudication import ClaimLedger, adjudicate_round, score_adjudicated  # noqa: E402
+from gauntlet.adjudication import ClaimLedger  # noqa: E402
 from gauntlet.attacks import ATTACK_CLASSES  # noqa: E402
-from gauntlet.claims import Claim, execute_claim, make_claim  # noqa: E402
+from gauntlet.claims import Claim, make_claim  # noqa: E402
 from gauntlet.mechanisms import MECHANISMS  # noqa: E402
 from gauntlet.netfix import apply_proxy_route  # noqa: E402
-from gauntlet.scoring import weight_vector  # noqa: E402
+from gauntlet.validator_core import commitment_key, score_validator_round  # noqa: E402
 
 CLEAN_ENV = {k: v for k, v in os.environ.items()
              if k.lower() not in ("https_proxy", "http_proxy", "all_proxy")}
@@ -185,7 +185,10 @@ def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
     for uid in range(len(mg.hotkeys)):
         if mg.hotkeys[uid] == miner_hotkey and mg.axons[uid].is_serving:
             ax = mg.axons[uid]
-            ax.ip = "127.0.0.1"  # same-host loopback, on-chain record untouched
+            # p0 queries its own same-host miner1 axon: loopback opt-in
+            # for this script only (external miners use advertised IPs
+            # in neurons/validator.py unless --loopback-axons is set).
+            ax.ip = "127.0.0.1"
             axons.append(ax)
     if not axons:
         log("axon transport: miner axon not serving in metagraph")
@@ -199,20 +202,25 @@ def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
             resps = dendrite.query(axons, AttackCommit(
                 round_id=round_id, attack_class=cls, budget=budget),
                 deserialize=False, timeout=20)
-            for resp in resps or []:
+            for ax, resp in zip(axons, resps or []):
                 if getattr(resp, "commitment", ""):
-                    commitments[(cls, budget)] = resp.commitment
+                    commitments[commitment_key(ax.hotkey, cls, budget)] = \
+                        resp.commitment
     claims, claim_commitments = [], []
     for cls in ATTACK_CLASSES:
         for budget in BUDGETS:
             resps = dendrite.query(axons, AttackReveal(
                 round_id=round_id, attack_class=cls, budget=budget),
                 deserialize=False, timeout=20)
-            for resp in resps or []:
+            for ax, resp in zip(axons, resps or []):
                 if getattr(resp, "claim_json", ""):
                     core = json.loads(resp.claim_json)
-                    claims.append(Claim(salt=resp.salt, **core))
-                    claim_commitments.append(commitments.get((cls, budget), ""))
+                    claim = Claim(salt=resp.salt, **core)
+                    if claim.miner_id != ax.hotkey:
+                        continue
+                    claims.append(claim)
+                    claim_commitments.append(commitments.get(
+                        commitment_key(ax.hotkey, cls, budget), ""))
     log(f"axon transport: {len(claims)} claims, {len(commitments)} commitments")
     return claims, claim_commitments
 
@@ -410,11 +418,6 @@ def main() -> None:
                 commitments.append(cheat.commitment())
                 sources.append(source)
 
-            signatures = []
-            for c in claims:
-                _, info = execute_claim(pkg, c.attack_class, c.budget)
-                signatures.append(info["signature"])
-
             mg = st.metagraph(args.netuid)
             uid_by_hotkey = {hk: i for i, hk in enumerate(mg.hotkeys)}
             round_meta = {
@@ -422,13 +425,22 @@ def main() -> None:
                 "block_start": block_start, "claims": len(claims),
                 "validators": {},
             }
+            burn_hotkey = wallets["owner"].hotkey.ss58_address
             for hotkey_name, label in VALIDATORS:
-                adjudications = adjudicate_round(
-                    pkg, claims, commitments, round_id, ledger=ledgers[label])
-                ledgers[label].absorb(adjudications)
-                scored = score_adjudicated(claims, adjudications, signatures)
                 miner_ids = sorted({c.miner_id for c in claims})
-                weights = weight_vector(scored, miner_ids)
+                vresult = score_validator_round(
+                    pkg, claims, commitments, round_id,
+                    miner_ids=miner_ids, burn_uid=burn_hotkey,
+                    ledger=ledgers[label],
+                    validator_hotkey=wallets[hotkey_name].hotkey.ss58_address,
+                    block=block_start,
+                    valid_uids=set(mg.hotkeys) | {burn_hotkey})
+                adjudications = vresult.adjudications
+                ledgers[label].absorb(adjudications)
+                weights = vresult.weights
+                with open(os.path.join(
+                        outdir, f"round-{r}-{label}-log.json"), "w") as f:
+                    json.dump(vresult.log, f, indent=2)
                 # On-chain row: only registered miners can receive weight.
                 uids, w = [], []
                 for miner_id, weight in sorted(weights.items()):
@@ -468,8 +480,9 @@ def main() -> None:
                 log(f"{label} uid={v_uid} permit="
                     f"{round_meta['validators'][label]['validator_permit']} "
                     f"weights={weights} submit={submit.get('response', submit.get('error'))}")
-                for c, adj, sc, source in zip(claims, adjudications, scored,
-                                              sources):
+                for c, adj, final, novelty, source in zip(
+                        claims, adjudications, vresult.per_claim_final,
+                        vresult.novelty_factors, sources):
                     rows.append({
                         "round": r, "round_id": round_id,
                         "mechanism": mechanism, "block_start": block_start,
@@ -484,7 +497,9 @@ def main() -> None:
                             "attack_cost"),
                         "adjudication_reason": adj.reason,
                         "adjudication_detail": adj.detail,
-                        "score": sc.score, "novelty_factor": sc.novelty_factor,
+                        "score": final, "novelty_factor": novelty,
+                        "burn": vresult.burn,
+                        "champion_family": vresult.champion_family,
                         "miner_weight": weights.get(c.miner_id, 0.0),
                         "fingerprint": adj.fingerprint,
                     })

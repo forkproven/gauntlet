@@ -19,7 +19,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 
-from .attacks import build_attack
+from .attacks import build_attack, validate_strategy_params
 from .harness import run_round
 from .mechanisms import MechanismPackage
 
@@ -62,9 +62,19 @@ class Claim:
 
 
 def execute_claim(pkg: MechanismPackage, attack_class: str,
-                  budget: float) -> tuple[dict, dict]:
-    """Execute an attack against a package; return (metrics, cost info)."""
-    plan = build_attack(pkg, attack_class, budget)
+                  budget: float,
+                  strategy_params: dict | None = None,
+                  ) -> tuple[dict, dict]:
+    """Execute an attack against a package; return (metrics, cost info).
+
+    ``strategy_params`` are the miner's validated parameters (see
+    ``gauntlet.attacks.validate_strategy_params``); ``None`` runs the
+    public library default — that default is exactly what the
+    baseline attacker runs, so a library claim earns zero margin.
+    Raises ValueError on invalid params / unknown class / budget cap,
+    before any re-execution work is spent.
+    """
+    plan = build_attack(pkg, attack_class, budget, strategy_params)
     result = run_round(pkg, plan.identities)
     metrics = dict(result.metrics)
     metrics["attack_cost"] = plan.cost
@@ -74,9 +84,16 @@ def execute_claim(pkg: MechanismPackage, attack_class: str,
 
 
 def make_claim(round_id: str, miner_id: str, pkg: MechanismPackage,
-               attack_class: str, budget: float, salt: str) -> Claim:
-    """Miner side: run the attack locally and build the claim."""
-    metrics, info = execute_claim(pkg, attack_class, budget)
+               attack_class: str, budget: float, salt: str,
+               strategy_params: dict | None = None) -> Claim:
+    """Miner side: run the attack locally and build the claim.
+
+    The claim binds the *executed* parameter set (requested params
+    merged with derived counts), so validator re-execution with
+    ``claim.strategy_params`` reproduces the identical plan.
+    """
+    metrics, info = execute_claim(pkg, attack_class, budget,
+                                  strategy_params)
     claimed = {k: metrics[k] for k in METRIC_KEYS}
     claimed["attack_cost"] = metrics["attack_cost"]
     claimed["attack_profit"] = metrics["attack_profit"]
@@ -100,7 +117,15 @@ def verify_claim(pkg: MechanismPackage, claim: Claim,
         return Verification(ok=False, reason="commitment mismatch")
     if claim.mechanism != pkg.name:
         return Verification(ok=False, reason="mechanism mismatch")
-    metrics, _ = execute_claim(pkg, claim.attack_class, claim.budget)
+    try:
+        validate_strategy_params(claim.attack_class,
+                                 claim.strategy_params)
+        metrics, _ = execute_claim(pkg, claim.attack_class, claim.budget,
+                                   claim.strategy_params)
+    except (ValueError, TypeError) as e:
+        return Verification(
+            ok=False,
+            reason=f"invalid strategy_params: {e}")
     worst = 0.0
     for k in METRIC_KEYS + ("attack_cost", "attack_profit"):
         claimed_v = float(claim.claimed.get(k, float("nan")))

@@ -20,6 +20,7 @@ Modes:
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -78,13 +79,35 @@ def live(args) -> None:
             json.loads(synapse.package_json))
         return synapse
 
+    # Miner-chosen strategy parameters: GAUNTLET_STRATEGY_PARAMS_JSON
+    # maps attack_class -> params object, e.g.
+    # {"sybil": {"work_per_bot": 0.2}}. A validator may also suggest
+    # params in the commit synapse; the miner's own env wins. Library
+    # defaults earn zero margin by design — parameterise to get paid.
+    try:
+        env_params = json.loads(
+            os.environ.get("GAUNTLET_STRATEGY_PARAMS_JSON", "{}"))
+    except json.JSONDecodeError:
+        env_params = {}
+
     def forward_commit(synapse: AttackCommit) -> AttackCommit:
         pkg = state["pkg"]
         if pkg is None:
             return synapse
-        claim = make_claim(synapse.round_id, wallet.hotkey.ss58_address,
-                           pkg, synapse.attack_class, synapse.budget,
-                           salt=f"{synapse.round_id}:{synapse.commitment}")
+        params = env_params.get(synapse.attack_class)
+        if params is None and getattr(synapse, "strategy_params_json", ""):
+            try:
+                params = json.loads(synapse.strategy_params_json)
+            except json.JSONDecodeError:
+                return synapse
+        try:
+            claim = make_claim(synapse.round_id,
+                               wallet.hotkey.ss58_address,
+                               pkg, synapse.attack_class, synapse.budget,
+                               salt=f"{synapse.round_id}:{synapse.commitment}",
+                               strategy_params=params)
+        except ValueError:
+            return synapse  # invalid params: no commitment, no crash
         # salt is bound to the validator-provided nonce field so the reveal
         # can be checked by any validator, not just the requester
         state["claims"][(synapse.round_id, synapse.attack_class,
