@@ -35,6 +35,28 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def derive_salt(nonce: str, miner_secret: str, round_id: str,
+                attack_class: str, budget: float) -> str:
+    """Commitment salt from validator nonce + miner-only secret.
+
+    Before 24 Dec 2026 the live miner used
+    ``salt = f"{round_id}:{commitment}"`` with the commitment field
+    still empty — i.e. ``"block-N:"``, guessable by anyone. A rival
+    who sees the commitment hash could brute-force the small
+    strategy-parameter space offline, recover the claim, and copy
+    it. Now the validator sends a fresh random ``nonce`` per round
+    and the miner mixes it with a secret that never leaves the
+    miner: ``salt = SHA256(nonce | secret | round | class | budget)``.
+    Without the secret the salt (and therefore a guessed claim's
+    commitment) cannot be reproduced; without a fresh nonce a salt
+    cannot be precomputed across rounds.
+    """
+    if not miner_secret:
+        raise ValueError("miner_secret must be non-empty")
+    return _hash("|".join([str(nonce), str(miner_secret), str(round_id),
+                           str(attack_class), repr(float(budget))]))
+
+
 @dataclass
 class Claim:
     round_id: str

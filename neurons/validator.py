@@ -121,21 +121,45 @@ def live(args) -> None:
             for ax in axons:
                 ax.ip = "127.0.0.1"
         if axons:
+            # Fresh random nonce per round: miners derive commitment
+            # salts from it plus their own secret (claims.derive_salt),
+            # so salts are neither guessable nor precomputable.
+            import secrets as _secrets
+            nonce = _secrets.token_hex(16)
             dendrite.query(axons, RoundTarget(
-                round_id=round_id,
+                round_id=round_id, nonce=nonce,
                 package_json=json.dumps(pkg.to_dict())), deserialize=False)
+            # Commitments are recorded with a receipt sequence
+            # (counter + block + timestamp) as each commit response is
+            # processed. Scoring sorts by that sequence, so identical
+            # claims pay the earliest recorded commitment rather than
+            # the first reveal in collection order. Honest boundary:
+            # dendrite.query returns a batch, so within one
+            # (class, budget) query the sequence follows response
+            # processing order (axon list order), not network arrival;
+            # commitments are not published on-chain and no commit
+            # window is chain-enforced today.
             commitments = {}
+            commit_meta = {}
+            sequence = 0
             for attack_class in ATTACK_CLASSES:
                 for budget in budgets:
                     commits = dendrite.query(axons, AttackCommit(
                         round_id=round_id, attack_class=attack_class,
-                        budget=budget), deserialize=False)
+                        budget=budget, nonce=nonce), deserialize=False)
                     for ax, resp in zip(axons, commits or []):
                         if getattr(resp, "commitment", ""):
-                            commitments[commitment_key(
-                                ax.hotkey, resp.attack_class,
-                                resp.budget)] = resp.commitment
-            claims, claim_commitments = [], []
+                            key = commitment_key(
+                                ax.hotkey, resp.attack_class, resp.budget)
+                            commitments[key] = resp.commitment
+                            commit_meta[key] = {
+                                "sequence": sequence,
+                                "block": subtensor.block,
+                                "timestamp": time.strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            }
+                            sequence += 1
+            claims, claim_commitments, claim_order = [], [], []
             for attack_class in ATTACK_CLASSES:
                 for budget in budgets:
                     reveals = dendrite.query(axons, AttackReveal(
@@ -158,6 +182,13 @@ def live(args) -> None:
                                              claim.budget)
                         claims.append(claim)
                         claim_commitments.append(commitments.get(key, ""))
+                        # Reveals without a recorded commitment sort
+                        # last; they fail commitment check anyway.
+                        claim_order.append(commit_meta.get(key, {
+                            "sequence": 10 ** 9 + len(claims),
+                            "block": subtensor.block,
+                            "timestamp": time.strftime(
+                                "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
             if claims:
                 miner_ids = sorted({c.miner_id for c in claims})
                 burn_uid = args.burn_hotkey or ""
@@ -165,7 +196,7 @@ def live(args) -> None:
                     result = score_validator_round(
                         pkg, claims, claim_commitments, round_id,
                         miner_ids=miner_ids, burn_uid=burn_uid,
-                        ledger=ledger,
+                        ledger=ledger, commit_order=claim_order,
                         validator_hotkey=wallet.hotkey.ss58_address,
                         block=subtensor.block,
                         timestamp=time.strftime(
@@ -179,7 +210,7 @@ def live(args) -> None:
                           flush=True)
                     time.sleep(60)
                     continue
-                ledger.absorb(result.adjudications)
+                ledger.absorb(result.adjudications, only_paid=True)
                 weights = result.weights
                 if args.log_dir:
                     os.makedirs(args.log_dir, exist_ok=True)

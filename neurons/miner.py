@@ -27,7 +27,7 @@ import time
 sys.path.insert(0, __file__.rsplit("/neurons/", 1)[0])
 
 from gauntlet.mechanisms import MECHANISMS, MechanismPackage
-from gauntlet.claims import make_claim
+from gauntlet.claims import derive_salt, make_claim
 from gauntlet.round import run_local_round
 
 
@@ -61,7 +61,8 @@ def live(args) -> None:
     import bittensor as bt
     from gauntlet.netfix import maybe_apply_from_env
     maybe_apply_from_env()
-    from gauntlet.protocol import AttackCommit, AttackReveal, RoundTarget
+    from gauntlet.protocol import (AttackCommit, AttackReveal,
+                                   RoundTarget, revealer_authorized)
 
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
     subtensor = bt.Subtensor(network=args.network)
@@ -72,11 +73,45 @@ def live(args) -> None:
             f"netuid {args.netuid} ({args.network}); register first "
             f"(see README: testnet registration).")
 
-    state = {"pkg": None, "claims": {}}
+    # Commitment salt secret: never sent anywhere. Env override lets
+    # an operator keep it stable across restarts; default is a fresh
+    # per-process random secret (claims are held in memory anyway, so
+    # a restart already loses unrevealed claims).
+    import secrets as _secrets
+    miner_secret = os.environ.get("GAUNTLET_MINER_SECRET") or \
+        _secrets.token_hex(32)
+
+    # Reveal authorization: only subnet validator hotkeys (permit
+    # holders + owner UID 0) plus an explicit operator allowlist
+    # (GAUNTLET_REVEAL_ALLOWLIST, comma-separated hotkeys — e.g. a
+    # validator whose permit is still pending its first epoch).
+    # Refreshed from the metagraph at most once a minute.
+    allowlist = {h.strip() for h in os.environ.get(
+        "GAUNTLET_REVEAL_ALLOWLIST", "").split(",") if h.strip()}
+    auth = {"hotkeys": set(allowlist), "refreshed": 0.0}
+
+    def refresh_authorized() -> None:
+        now = time.time()
+        if now - auth["refreshed"] < 60 and auth["hotkeys"]:
+            return
+        try:
+            mg = subtensor.metagraph(args.netuid)
+            allowed = set(allowlist)
+            for uid, hotkey in enumerate(mg.hotkeys):
+                if uid == 0 or bool(mg.validator_permit[uid]):
+                    allowed.add(hotkey)
+            auth["hotkeys"] = allowed
+            auth["refreshed"] = now
+        except Exception:  # noqa: BLE001 - keep last known set
+            auth["refreshed"] = now
+
+    refresh_authorized()
+    state = {"pkg": None, "claims": {}, "nonce": ""}
 
     def forward_target(synapse: RoundTarget) -> RoundTarget:
         state["pkg"] = MechanismPackage.from_dict(
             json.loads(synapse.package_json))
+        state["nonce"] = getattr(synapse, "nonce", "") or ""
         return synapse
 
     # Miner-chosen strategy parameters: GAUNTLET_STRATEGY_PARAMS_JSON
@@ -100,24 +135,37 @@ def live(args) -> None:
                 params = json.loads(synapse.strategy_params_json)
             except json.JSONDecodeError:
                 return synapse
+        # Salt = hash(validator nonce | miner secret | round | class
+        # | budget). The old salt was f"{round_id}:" (commitment
+        # field still empty) — guessable, so a rival could brute-force
+        # the claim from the commitment hash. The nonce comes from
+        # the commit synapse, falling back to the round target's.
+        nonce = getattr(synapse, "nonce", "") or state["nonce"]
         try:
-            claim = make_claim(synapse.round_id,
-                               wallet.hotkey.ss58_address,
-                               pkg, synapse.attack_class, synapse.budget,
-                               salt=f"{synapse.round_id}:{synapse.commitment}",
-                               strategy_params=params)
+            claim = make_claim(
+                synapse.round_id, wallet.hotkey.ss58_address,
+                pkg, synapse.attack_class, synapse.budget,
+                salt=derive_salt(nonce, miner_secret, synapse.round_id,
+                                 synapse.attack_class, synapse.budget),
+                strategy_params=params)
         except ValueError:
             return synapse  # invalid params: no commitment, no crash
-        # salt is bound to the validator-provided nonce field so the reveal
-        # can be checked by any validator, not just the requester
         state["claims"][(synapse.round_id, synapse.attack_class,
                          synapse.budget)] = claim
         synapse.commitment = claim.commitment()
         return synapse
 
     def forward_reveal(synapse: AttackReveal) -> AttackReveal:
-        # reveal is served from a separate query in this template: the
-        # validator asks for the full claim after the commit window closes
+        # Reveal is served only to authorized validator hotkeys
+        # (permit holders + owner UID 0 + operator allowlist). Before
+        # 24 Dec 2026 any caller could fetch the full claim at any
+        # time. Caller identity is the synapse dendrite hotkey,
+        # authenticated by the axon signature check.
+        refresh_authorized()
+        caller = getattr(getattr(synapse, "dendrite", None),
+                         "hotkey", None)
+        if not revealer_authorized(caller, auth["hotkeys"]):
+            return synapse  # empty claim_json: reveal denied
         key = (synapse.round_id, synapse.attack_class, synapse.budget)
         claim = state["claims"].get(key)
         if claim is not None:

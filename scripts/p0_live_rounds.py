@@ -40,7 +40,7 @@ sys.path.insert(0, ROOT)
 
 from gauntlet.adjudication import ClaimLedger  # noqa: E402
 from gauntlet.attacks import ATTACK_CLASSES  # noqa: E402
-from gauntlet.claims import Claim, make_claim  # noqa: E402
+from gauntlet.claims import Claim, derive_salt, make_claim  # noqa: E402
 from gauntlet.mechanisms import MECHANISMS  # noqa: E402
 from gauntlet.netfix import apply_proxy_route  # noqa: E402
 from gauntlet.validator_core import commitment_key, score_validator_round  # noqa: E402
@@ -161,8 +161,11 @@ def start_miner(netuid: int, outdir: str):
 
 
 def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
-    """Commit->reveal against the miner axon. Returns (claims, commitments)
-    or ([], []) if transport fails; caller labels the fallback honestly."""
+    """Commit->reveal against the miner axon. Returns (claims,
+    commitments, commit_order) or ([], [], []) if transport fails;
+    caller labels the fallback honestly. A fresh nonce is sent so
+    the miner derives salts from nonce + its own secret; commit
+    receipt sequence/block/timestamp are recorded per commitment."""
     import bittensor as bt
     import bittensor.utils.networking as nw
     from gauntlet.protocol import AttackCommit, AttackReveal, RoundTarget
@@ -192,21 +195,30 @@ def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
             axons.append(ax)
     if not axons:
         log("axon transport: miner axon not serving in metagraph")
-        return [], []
+        return [], [], []
+    import secrets as _secrets
+    nonce = _secrets.token_hex(16)
     dendrite.query(axons, RoundTarget(
-        round_id=round_id, package_json=json.dumps(pkg.to_dict())),
+        round_id=round_id, nonce=nonce,
+        package_json=json.dumps(pkg.to_dict())),
         deserialize=False, timeout=20)
-    commitments = {}
+    commitments, commit_meta, sequence = {}, {}, 0
     for cls in ATTACK_CLASSES:
         for budget in BUDGETS:
             resps = dendrite.query(axons, AttackCommit(
-                round_id=round_id, attack_class=cls, budget=budget),
+                round_id=round_id, attack_class=cls, budget=budget,
+                nonce=nonce),
                 deserialize=False, timeout=20)
             for ax, resp in zip(axons, resps or []):
                 if getattr(resp, "commitment", ""):
-                    commitments[commitment_key(ax.hotkey, cls, budget)] = \
-                        resp.commitment
-    claims, claim_commitments = [], []
+                    key = commitment_key(ax.hotkey, cls, budget)
+                    commitments[key] = resp.commitment
+                    commit_meta[key] = {
+                        "sequence": sequence, "block": st.block,
+                        "timestamp": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                    sequence += 1
+    claims, claim_commitments, claim_order = [], [], []
     for cls in ATTACK_CLASSES:
         for budget in BUDGETS:
             resps = dendrite.query(axons, AttackReveal(
@@ -219,10 +231,15 @@ def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
                     if claim.miner_id != ax.hotkey:
                         continue
                     claims.append(claim)
-                    claim_commitments.append(commitments.get(
-                        commitment_key(ax.hotkey, cls, budget), ""))
+                    key = commitment_key(ax.hotkey, cls, budget)
+                    claim_commitments.append(commitments.get(key, ""))
+                    claim_order.append(commit_meta.get(key, {
+                        "sequence": 10 ** 9 + len(claims),
+                        "block": st.block,
+                        "timestamp": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
     log(f"axon transport: {len(claims)} claims, {len(commitments)} commitments")
-    return claims, claim_commitments
+    return claims, claim_commitments, claim_order
 
 
 def injected_cheats(pkg, round_id: str, valid_claim: Claim,
@@ -389,24 +406,36 @@ def main() -> None:
             round_id = f"p0-r{r}-block-{block_start}"
             log(f"=== round {r}/{args.rounds} {round_id} mechanism={mechanism}")
 
-            claims, commitments, sources = [], [], []
+            claims, commitments, claim_order, sources = [], [], [], []
             try:
-                claims, commitments = axon_claims(
+                claims, commitments, claim_order = axon_claims(
                     st, args.netuid, pkg, round_id, miner_hotkey)
             except Exception as e:  # noqa: BLE001
                 log(f"axon transport failed, labelled fallback: {e!r}")
-                claims, commitments = [], []
+                claims, commitments, claim_order = [], [], []
             if len(claims) == len(ATTACK_CLASSES) * len(BUDGETS):
                 sources = ["miner1_axon_commit_reveal"] * len(claims)
             else:
-                claims, commitments = [], []
+                # Labelled in-process fallback: same salt derivation
+                # as the live miner (random nonce + local secret), so
+                # fallback commitments are not guessable either.
+                import secrets as _secrets
+                fb_nonce = _secrets.token_hex(16)
+                fb_secret = _secrets.token_hex(32)
+                claims, commitments, claim_order = [], [], []
                 for cls in ATTACK_CLASSES:
                     for budget in BUDGETS:
-                        c = make_claim(round_id, miner_hotkey, pkg, cls,
-                                       budget,
-                                       salt=f"{round_id}:{cls}:{budget}")
+                        c = make_claim(
+                            round_id, miner_hotkey, pkg, cls, budget,
+                            salt=derive_salt(fb_nonce, fb_secret,
+                                             round_id, cls, budget))
                         claims.append(c)
                         commitments.append(c.commitment())
+                        claim_order.append({
+                            "sequence": len(claim_order),
+                            "block": block_start,
+                            "timestamp": time.strftime(
+                                "%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                 sources = ["in_process_miner_code_path_fallback"] * len(claims)
                 log("using labelled in-process fallback for honest claims")
 
@@ -416,6 +445,10 @@ def main() -> None:
                                                  prior_round_claim):
                 claims.append(cheat)
                 commitments.append(cheat.commitment())
+                claim_order.append({
+                    "sequence": len(claim_order), "block": block_start,
+                    "timestamp": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                 sources.append(source)
 
             mg = st.metagraph(args.netuid)
@@ -431,12 +464,12 @@ def main() -> None:
                 vresult = score_validator_round(
                     pkg, claims, commitments, round_id,
                     miner_ids=miner_ids, burn_uid=burn_hotkey,
-                    ledger=ledgers[label],
+                    ledger=ledgers[label], commit_order=claim_order,
                     validator_hotkey=wallets[hotkey_name].hotkey.ss58_address,
                     block=block_start,
                     valid_uids=set(mg.hotkeys) | {burn_hotkey})
                 adjudications = vresult.adjudications
-                ledgers[label].absorb(adjudications)
+                ledgers[label].absorb(adjudications, only_paid=True)
                 weights = vresult.weights
                 with open(os.path.join(
                         outdir, f"round-{r}-{label}-log.json"), "w") as f:

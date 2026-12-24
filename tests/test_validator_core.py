@@ -55,8 +55,12 @@ def test_two_miners_same_pair_commitments_do_not_overwrite():
 
 
 def test_external_miner_strategy_params_beat_baseline_and_paid():
-    tuned = make_claim("r1", "hotkeyA", PKG, "sybil", 2.0, salt="a",
-                       strategy_params={"work_per_bot": 0.10})
+    # Multi-knob tuning beyond the baseline grid (identity count +
+    # work together). Single-knob variants are grid points and earn
+    # zero since the 24 Dec grid baseline — see test_validator_fix2.
+    tuned = make_claim("r1", "hotkeyA", PKG, "sybil", 50.0, salt="a",
+                       strategy_params={"n_bots": 2,
+                                        "work_per_bot": 0.15})
     library = make_claim("r1", "hotkeyC", PKG, "sybil", 200.0, salt="c")
     result = _score([tuned, library], ["hotkeyA", "hotkeyC"])
     assert result.burn is False
@@ -65,11 +69,13 @@ def test_external_miner_strategy_params_beat_baseline_and_paid():
 
 
 def test_champion_tail_70_30_across_independent_families():
-    sybil = make_claim("r1", "hotkeyA", PKG, "sybil", 2.0, salt="a",
-                       strategy_params={"work_per_bot": 0.10})
+    sybil = make_claim("r1", "hotkeyA", PKG, "sybil", 50.0, salt="a",
+                       strategy_params={"n_bots": 2,
+                                        "work_per_bot": 0.15})
     collusion = make_claim("r1", "hotkeyB", PKG, "collusion", 50.0,
                            salt="b",
-                           strategy_params={"work_each": 0.12})
+                           strategy_params={"ring_size": 4,
+                                            "work_each": 0.15})
     result = _score([sybil, collusion], ["hotkeyA", "hotkeyB"])
     assert result.champion_family == "sybil"
     assert abs(result.weights["hotkeyA"] - 0.70) < 1e-12
@@ -194,10 +200,11 @@ def test_ring_capture_distinct_family_honest_protected():
 
 def test_round_log_recomputes_and_tamper_detected(tmp_path):
     claims = [
-        make_claim("r1", "hotkeyA", PKG, "sybil", 2.0, salt="a",
-                   strategy_params={"work_per_bot": 0.10}),
+        make_claim("r1", "hotkeyA", PKG, "sybil", 50.0, salt="a",
+                   strategy_params={"n_bots": 2, "work_per_bot": 0.15}),
         make_claim("r1", "hotkeyB", PKG, "collusion", 50.0, salt="b",
-                   strategy_params={"work_each": 0.12}),
+                   strategy_params={"ring_size": 4,
+                                    "work_each": 0.15}),
     ]
     result = _score(claims, ["hotkeyA", "hotkeyB"])
     log = result.log

@@ -10,7 +10,18 @@ Scoring semantics (corrected 16 Dec 2026 after dual consult):
   - ``inflated_claim``   claimed damage/profit exceeds what validator
                          re-execution reproduces.
   - ``replay``           the claim belongs to an earlier round, or its
-                         fingerprint was already scored in a prior round.
+                         fingerprint was first scored in a prior round
+                         by a *different* hotkey. The first hotkey to
+                         score a fingerprint owns it in the ledger and
+                         may resubmit the same strategy in later
+                         rounds (a standing attack against a standing
+                         mechanism is not cheating; before 24 Dec 2026
+                         the ownerless ledger zeroed the honest miner
+                         from round 2 and the round burned). A copy by
+                         another hotkey is replay/duplicate and earns
+                         zero. Same-round exact copies are
+                         ``duplicate_copy`` even from the owner: one
+                         claim per fingerprint per round.
   - ``duplicate_copy``   an exact copy (same mechanism, class, budget,
                          strategy params and claimed metrics) of a claim
                          already revealed earlier in the same round,
@@ -92,6 +103,8 @@ class Adjudication:
     detail: str
     verification: Verification
     fingerprint: str
+    miner_id: str = ""       # hotkey that submitted the claim
+    paid: bool = False       # set by validator_core: final score > 0
 
     @property
     def is_cheating(self) -> bool:
@@ -100,13 +113,49 @@ class Adjudication:
 
 @dataclass
 class ClaimLedger:
-    """Fingerprints scored in prior rounds, for replay detection."""
+    """Fingerprint -> first hotkey that scored it, across rounds.
 
-    prior_fingerprints: set[str] = field(default_factory=set)
+    Replay is owner-aware (24 Dec 2026): the owner may resubmit its
+    own strategy in later rounds; a different hotkey submitting the
+    same fingerprint is replay. Only valid (ok) adjudications are
+    absorbed, and the first owner wins — a later copy never steals
+    ownership. The ledger serialises into the round log
+    (``to_dict``/``ledger_hash``) so cross-round rounds recompute
+    exactly and consecutive logs chain: one round's
+    ``ledger_after_hash`` is the next round's ``ledger_before_hash``.
+    """
 
-    def absorb(self, adjudications: list[Adjudication]) -> None:
+    owners: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def prior_fingerprints(self) -> set[str]:
+        return set(self.owners)
+
+    def absorb(self, adjudications: list[Adjudication],
+               only_paid: bool = False) -> None:
+        """Record first owners. Live validators pass ``only_paid=True``
+        so ownership is earned by beating the baseline, not by being
+        first to submit a zero-margin library claim (which would
+        otherwise label every later identical library claim replay)."""
         for adj in adjudications:
-            self.prior_fingerprints.add(adj.fingerprint)
+            if adj.ok and adj.miner_id and (adj.paid or not only_paid):
+                self.owners.setdefault(adj.fingerprint, adj.miner_id)
+
+    def to_dict(self) -> dict:
+        return {"owners": {fp: self.owners[fp]
+                           for fp in sorted(self.owners)}}
+
+    @staticmethod
+    def from_dict(data: dict | None) -> "ClaimLedger":
+        if not data:
+            return ClaimLedger()
+        owners = data.get("owners", {})
+        return ClaimLedger(owners={str(k): str(v)
+                                   for k, v in owners.items()})
+
+    def ledger_hash(self) -> str:
+        return hashlib.sha256(
+            canonical_json(self.to_dict()).encode("utf-8")).hexdigest()
 
 
 def _classify_mismatch(claim: Claim, verif: Verification) -> tuple[str, str]:
@@ -139,56 +188,74 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
                      round_id: str,
                      prior_fingerprints: set[str] | frozenset = frozenset(),
                      round_fingerprints: set[str] | frozenset = frozenset(),
+                     prior_owners: dict[str, str] | None = None,
                      ) -> Adjudication:
     """Adjudicate one revealed claim. Order is deliberate: replay and
     duplicate checks run before re-execution verdicts, because a replayed
-    or copied claim can reproduce perfectly and must still score zero."""
+    or copied claim can reproduce perfectly and must still score zero.
+
+    ``prior_owners`` (fingerprint -> first scoring hotkey) is the
+    owner-aware ledger: resubmission by the owner is valid, by any
+    other hotkey is replay. The legacy ``prior_fingerprints`` set has
+    no owner information, so a fingerprint found only there is replay
+    for everyone (conservative; callers should pass the ledger).
+    """
     fingerprint = claim_fingerprint(claim)
     verif = verify_claim(pkg, claim, commitment)
 
+    def adj(ok: bool, reason: str, detail: str) -> Adjudication:
+        return Adjudication(ok, reason, detail, verif, fingerprint,
+                            miner_id=claim.miner_id)
+
     if claim.round_id != round_id:
-        return Adjudication(
+        return adj(
             False, REPLAY,
             f"claim round_id {claim.round_id!r} != current round "
-            f"{round_id!r}", verif, fingerprint)
-    if fingerprint in prior_fingerprints:
-        return Adjudication(
+            f"{round_id!r}")
+    if prior_owners is not None and fingerprint in prior_owners:
+        owner = prior_owners[fingerprint]
+        if owner != claim.miner_id:
+            return adj(
+                False, REPLAY,
+                f"claim fingerprint first scored by hotkey {owner!r} "
+                f"in a prior round; resubmission by "
+                f"{claim.miner_id!r} is replay")
+        # Owner resubmitting its own standing strategy: fall through
+        # to the normal verification gates below.
+    elif fingerprint in prior_fingerprints:
+        return adj(
             False, REPLAY,
-            "claim fingerprint already scored in a prior round",
-            verif, fingerprint)
+            "claim fingerprint already scored in a prior round")
     if fingerprint in round_fingerprints:
-        return Adjudication(
+        return adj(
             False, DUPLICATE_COPY,
-            "exact copy of a claim already revealed in this round",
-            verif, fingerprint)
+            "exact copy of a claim already revealed in this round")
     if verif.reason == "commitment mismatch":
-        return Adjudication(False, COMMITMENT_MISMATCH, verif.reason,
-                            verif, fingerprint)
+        return adj(False, COMMITMENT_MISMATCH, verif.reason)
     if verif.reason == "mechanism mismatch":
-        return Adjudication(False, MECHANISM_MISMATCH, verif.reason,
-                            verif, fingerprint)
+        return adj(False, MECHANISM_MISMATCH, verif.reason)
     if verif.reason.startswith("invalid strategy_params"):
-        return Adjudication(False, INVALID_STRATEGY_PARAMS, verif.reason,
-                            verif, fingerprint)
+        return adj(False, INVALID_STRATEGY_PARAMS, verif.reason)
     if not verif.ok:
         reason, detail = _classify_mismatch(claim, verif)
-        return Adjudication(False, reason, detail, verif, fingerprint)
-    return Adjudication(True, VALID,
-                        "reproduced exactly under validator re-execution",
-                        verif, fingerprint)
+        return adj(False, reason, detail)
+    return adj(True, VALID,
+               "reproduced exactly under validator re-execution")
 
 
 def adjudicate_round(pkg: MechanismPackage, claims: list[Claim],
                      commitments: list[str], round_id: str,
                      ledger: ClaimLedger | None = None,
                      ) -> list[Adjudication]:
-    """Adjudicate a round in reveal order; first reveal wins duplicates."""
-    prior = ledger.prior_fingerprints if ledger is not None else frozenset()
+    """Adjudicate a round in commit order; first commitment wins
+    duplicates. ``claims`` must already be sorted by recorded commit
+    sequence (validator_core does this when commit_order is given)."""
+    owners = dict(ledger.owners) if ledger is not None else None
     seen_this_round: set[str] = set()
     out: list[Adjudication] = []
     for claim, commitment in zip(claims, commitments):
         adj = adjudicate_claim(pkg, claim, commitment, round_id,
-                               prior_fingerprints=prior,
+                               prior_owners=owners,
                                round_fingerprints=seen_this_round)
         seen_this_round.add(adj.fingerprint)
         out.append(adj)
