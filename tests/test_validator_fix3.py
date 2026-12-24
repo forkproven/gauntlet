@@ -492,14 +492,21 @@ def test_g_ledger_persists_across_restart_hash_chain(tmp_path):
     # Simulated restart: fresh object from disk only.
     restored = ClaimLedger.load(path)
     assert restored.owners == ledger.owners
-    assert restored.ledger_hash() == r1.log["ledger_after_hash"]
+    # Fix round 7 split: manual absorb incl. best_paid simulates
+    # a paid round, so the persisted ledger equals
+    # ledger_after_payment; the log's ledger_after is
+    # ownership-only (written before payment).
+    assert restored.ledger_hash() == ClaimLedger.from_dict(
+        r1.ledger_after_payment).ledger_hash()
+    assert "best_paid" not in r1.log["ledger_after"]
 
     # Copy by other hotkey after restart: still replay.
     cp = _copy_claim()
     r2 = _score([cp], ["hotkeyB"], ledger=restored, round_id="r2")
     assert r2.adjudications[0].reason == "replay"
     assert r2.weights["hotkeyB"] == 0.0
-    assert r2.log["ledger_before_hash"] == r1.log["ledger_after_hash"]
+    assert r2.log["ledger_before_hash"] == ClaimLedger.from_dict(
+        r1.ledger_after_payment).ledger_hash()
     assert verify_round_log(copy.deepcopy(r2.log))["ok"] is True
 
     # Owner after restart: still paid, chain continues.

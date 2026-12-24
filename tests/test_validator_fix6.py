@@ -317,12 +317,17 @@ def test_rate_limited_round_completes_receipt_restart_clean(tmp_path):
         (tmp_path / "r1.weights.json").read_text())
     assert receipt["status"] == "rate_limited_not_sent"
     assert receipt["rate_limit_state"] == state
-    # Ownership + record deliberately stay recorded (revealed
-    # claim; cancelling would let a copycat steal the fingerprint
-    # during the rate-limit window).
+    # Ownership deliberately stays recorded (revealed claim;
+    # cancelling would let a copycat steal the fingerprint during
+    # the rate-limit window). SUPERSEDED fix round 7: the
+    # best-paid record no longer stays — nobody was paid, so no
+    # paid record is born (stale-record griefing); it is recorded
+    # only after a successful set_weights. See
+    # tests/test_validator_fix7.py.
     loaded = ClaimLedger.load(ledger_path)
     assert list(loaded.owners.values()) == ["hotkeyA"]
-    assert loaded.best_paid
+    assert loaded.best_paid == {}
+    assert receipt["best_paid_recorded"] is False
     # Next startup: clean, no acknowledgement needed.
     assert V.reconcile_startup(loaded, ledger_path,
                                str(tmp_path))["reconcile"] == "clean"

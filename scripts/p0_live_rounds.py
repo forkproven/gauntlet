@@ -510,7 +510,11 @@ def main() -> None:
                     block=block_start,
                     valid_uids=set(mg.hotkeys) | {burn_hotkey})
                 adjudications = vresult.adjudications
-                ledgers[label].absorb(adjudications, only_paid=True)
+                # Ownership now, best-paid record only after a
+                # successful live set_weights (fix round 7 split;
+                # a dry run must not birth a paid record).
+                ledgers[label].absorb(adjudications, only_paid=True,
+                                      include_best_paid=False)
                 ledgers[label].save(os.path.join(
                     outdir, f"ledger-{label}.json"))
                 weights = vresult.weights
@@ -541,6 +545,12 @@ def main() -> None:
                             uids=uids, weights=w, wait_for_inclusion=True,
                             wait_for_finalization=False)
                         submit["response"] = response_dict(resp)
+                        if getattr(resp, "success", True) is not False:
+                            ledgers[label].record_best_paid(
+                                adjudications)
+                            ledgers[label].save(os.path.join(
+                                outdir, f"ledger-{label}.json"))
+                            submit["best_paid_recorded"] = True
                     except Exception as e:  # noqa: BLE001
                         submit["error"] = repr(e)
                 try:

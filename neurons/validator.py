@@ -41,7 +41,8 @@ import time
 
 sys.path.insert(0, __file__.rsplit("/neurons/", 1)[0])
 
-from gauntlet.adjudication import ClaimLedger
+from gauntlet.adjudication import ClaimLedger, record_key
+from gauntlet.claims import is_finite_number
 from gauntlet.claims import Claim
 from gauntlet.mechanisms import MECHANISMS
 from gauntlet.round import run_local_round
@@ -68,6 +69,22 @@ def _placeholder_claim(axon_hotkey: str, mechanism: str,
 # parsing — "["*100000 previously RecursionError-crashed the
 # validator inside json.loads, outside the except tuple.
 MAX_CLAIM_JSON_BYTES = 8192
+
+# Aggregate batch caps (fix round 7, consult ChatGPT): the per-
+# reveal 8 KB cap bounds ONE payload, but many axons x 12
+# (class, budget) batches of ~8 KB reveals could still DoS
+# validator memory/CPU in parse + adjudication + round log.
+# Per round, at most MAX_CLAIMS_PER_ROUND reveals are processed
+# (parsed/adjudicated on their merits) and at most
+# MAX_REVEAL_BYTES_PER_ROUND reveal bytes are parsed; reveals
+# beyond either cap are recorded as placeholder invalid_claim
+# WITHOUT parsing (counted in the shared batch_budget dict the
+# live loop threads through every batch of the round). Order is
+# batch/axon order — a fairness limit stated plainly: at netuid
+# 688 scale (3 UIDs) the cap is unreachable honestly; raise it
+# as the subnet grows, before honest claims can hit it.
+MAX_CLAIMS_PER_ROUND = 512
+MAX_REVEAL_BYTES_PER_ROUND = MAX_CLAIMS_PER_ROUND * MAX_CLAIM_JSON_BYTES
 
 
 def process_commit_batch(axons, responses, attack_class: str,
@@ -102,14 +119,26 @@ def process_reveal_batch(axons, responses, attack_class: str,
                          commit_meta: dict, claims: list,
                          claim_commitments: list, claim_order: list, *,
                          mechanism: str, round_id: str, block,
-                         timestamp: str) -> None:
+                         timestamp: str,
+                         batch_budget: dict | None = None) -> None:
     """Collect one (class, budget) reveal batch in place.
 
     Every non-empty reveal becomes a claim in the round: parseable
     claims adjudicate on their merits (malformed fields zero with a
     recorded reason in validator_core), unparseable or
     impersonating reveals become placeholder ``invalid_claim``
-    rows. Nothing here raises on miner-controlled payloads."""
+    rows. Nothing here raises on miner-controlled payloads.
+
+    Aggregate caps (fix round 7): ``batch_budget`` is the round-
+    shared {"processed": int, "bytes": int, "ignored_excess": int}
+    counter; reveals beyond MAX_CLAIMS_PER_ROUND processed or
+    MAX_REVEAL_BYTES_PER_ROUND parsed bytes become placeholder
+    invalid_claim rows unparsed and increment ignored_excess.
+    Callers that omit it get a per-call budget seeded from the
+    claims already accumulated."""
+    if batch_budget is None:
+        batch_budget = {"processed": len(claims), "bytes": 0,
+                        "ignored_excess": 0}
     for ax, resp in zip(axons, responses or []):
         # Per-axon isolation (fix round 6): ANY failure handling
         # one miner's reveal — RecursionError from deeply nested
@@ -123,7 +152,20 @@ def process_reveal_batch(axons, responses, attack_class: str,
                 continue
             salt = getattr(resp, "salt", "")
             claim = None
-            if isinstance(claim_json, str) \
+            reveal_bytes = len(claim_json) \
+                if isinstance(claim_json, str) else 0
+            over_cap = (
+                batch_budget["processed"] >= MAX_CLAIMS_PER_ROUND
+                or batch_budget["bytes"] + reveal_bytes
+                > MAX_REVEAL_BYTES_PER_ROUND)
+            if over_cap:
+                # Recorded invalid/ignored with the aggregate-cap
+                # reason counted; never parsed (fix round 7).
+                batch_budget["ignored_excess"] += 1
+            else:
+                batch_budget["processed"] += 1
+                batch_budget["bytes"] += reveal_bytes
+            if not over_cap and isinstance(claim_json, str) \
                     and len(claim_json) <= MAX_CLAIM_JSON_BYTES:
                 try:
                     core = json.loads(claim_json)
@@ -210,6 +252,47 @@ def weights_rate_limit_state(subtensor, netuid: int, uid: int):
     return {"blocks_since_last_update": int(bslu),
             "weights_rate_limit": int(wrl),
             "rate_limited": int(bslu) <= int(wrl)}
+
+
+class NoPayableUidsNotSent(RuntimeError):
+    """set_weights provably never sent: no payable UID row.
+
+    Fix round 7: previously the live closure returned a string
+    ("no payable uids; nothing set") that finalize_round treated
+    as a successful set — best-paid record would have been born
+    from a round that sent nothing. Like RateLimitedNotSent this
+    completes the round with a not-sent receipt; ownership stays
+    recorded, the paid record does not."""
+
+
+def set_weights_with_precheck(subtensor, wallet, netuid: int,
+                              own_uid, uids, weights, *,
+                              wait_for_inclusion: bool = False):
+    """The live set_weights call site, extracted for regression
+    tests (fix round 7, consult DeepSeek: the pre-check call site
+    in the live loop tail was unverified from the fetch).
+
+    Order is the contract: empty row -> NoPayableUidsNotSent
+    (nothing attempted); rate-limit pre-check with the SDK's own
+    methods -> RateLimitedNotSent BEFORE any extrinsic; only
+    then subtensor.set_weights. A success=False AFTER the
+    pre-check passed (state changed between pre-check and SDK,
+    or any other rejection) is an UNKNOWN outcome and raises
+    RuntimeError — never reclassified as not-sent (consult
+    ChatGPT race condition)."""
+    if not uids:
+        raise NoPayableUidsNotSent(
+            "no payable uids; set_weights not attempted")
+    if own_uid is not None:
+        state = weights_rate_limit_state(subtensor, netuid, own_uid)
+        if state is not None and state["rate_limited"]:
+            raise RateLimitedNotSent(state)
+    resp = subtensor.set_weights(
+        wallet=wallet, netuid=netuid, uids=uids, weights=weights,
+        wait_for_inclusion=wait_for_inclusion)
+    if getattr(resp, "success", True) is False:
+        raise RuntimeError(f"set_weights rejected: {resp!r}")
+    return resp
 
 
 def atomic_write_json(path: str, obj) -> None:
@@ -315,6 +398,83 @@ def _log_content_order(path: str, log: dict):
     return (2, "", os.path.getmtime(path), path)
 
 
+def _read_receipt(log_path: str):
+    """Weights receipt dict for a round log, or None if absent.
+    A present-but-corrupt receipt refuses startup: it is the
+    payment record the hash chain now depends on (fix round 7)."""
+    receipt_path = log_path[:-len(".json")] + ".weights.json"
+    if not os.path.exists(receipt_path):
+        return None
+    try:
+        with open(receipt_path, encoding="utf-8") as f:
+            receipt = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(
+            f"weights receipt {receipt_path} is unreadable/corrupt "
+            f"({e}); refusing to start until the operator "
+            "inspects it")
+    if not isinstance(receipt, dict):
+        raise SystemExit(
+            f"weights receipt {receipt_path} is not a JSON object; "
+            "refusing to start")
+    return receipt
+
+
+def _effective_after_hash(log_path: str, log: dict) -> str:
+    """Ledger hash the NEXT round must chain from (fix round 7).
+
+    The round log's ledger_after is ownership-only (written
+    before payment). When weights were set, the receipt carries
+    ledger_after_payment (ownership + best-paid record) and that
+    is the chain head; for not-sent receipts (rate-limited / no
+    payable uids) and missing receipts the head is the log's
+    ownership-only ledger_after."""
+    receipt = _read_receipt(log_path)
+    if receipt is not None and receipt.get("status") == "set" \
+            and isinstance(receipt.get("ledger_after_payment_hash"),
+                           str):
+        embedded = ClaimLedger.from_dict(
+            receipt.get("ledger_after_payment")).ledger_hash()
+        if embedded != receipt["ledger_after_payment_hash"]:
+            raise SystemExit(
+                f"weights receipt for {log_path}: embedded "
+                "ledger_after_payment does not hash to "
+                "ledger_after_payment_hash; refusing to start on "
+                "a broken hash chain")
+        return receipt["ledger_after_payment_hash"]
+    return log["ledger_after_hash"]
+
+
+def _expected_after_payment(log: dict) -> ClaimLedger:
+    """Ownership ledger_after + best-paid records recomputed from
+    the log's own paid rows. Lets reconciliation recognise the
+    crash window 'best-paid saved, receipt not yet written'
+    without trusting a receipt that does not exist."""
+    from gauntlet.mechanisms import MechanismPackage
+    ledger = ClaimLedger.from_dict(log.get("ledger_after"))
+    try:
+        pkg = MechanismPackage.from_dict(log["package"])
+    except Exception:  # noqa: BLE001 - malformed log package
+        return ledger
+    for row in log.get("claims") or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("adjudication_reason") != "valid" \
+                or not is_finite_number(row.get("final_score")) \
+                or float(row["final_score"]) <= 0 \
+                or not is_finite_number(row.get("utility_u")):
+            continue
+        key = record_key(pkg, str(row.get("attack_class") or ""))
+        current = ledger.best_paid.get(key)
+        if current is None \
+                or float(row["utility_u"]) > float(current["u"]):
+            ledger.best_paid[key] = {
+                "u": float(row["utility_u"]),
+                "hotkey": str(row.get("miner_hotkey") or "")}
+    return ledger
+
+
+
 def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                       log_dir: str, *,
                       acknowledge_unreceipted: bool = False,
@@ -325,7 +485,13 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
     (4) weights receipt. The log embeds ledger_before/after, so a
     crash between steps is recoverable or detectable here:
 
-    - ledger == last log's ledger_after + receipt present: clean.
+    - ledger == last log's ledger_after (ownership-only, fix
+      round 7) + not-sent receipt: clean. + "set" receipt: crash
+      after receipt, before best-paid save — recover
+      ledger_after_payment from the receipt. Ledger ==
+      receipt ledger_after_payment: clean. The hash chain heads
+      at the receipt's ledger_after_payment for set rounds, at
+      the log's ownership-only ledger_after otherwise.
     - ledger == last log's ledger_before: crash after log, before
       ledger save; weights were provably never set (step 3 runs
       only after step 2). Recover by persisting ledger_after.
@@ -375,12 +541,14 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
     # instead of reordering by mtime to hide it.
     logs.sort(key=lambda item: _log_content_order(item[0], item[1]))
     for (prev_path, prev), (path, log) in zip(logs, logs[1:]):
-        if log["ledger_before_hash"] != prev["ledger_after_hash"]:
+        if log["ledger_before_hash"] != _effective_after_hash(
+                prev_path, prev):
             raise SystemExit(
                 f"round log chain broken at {path}: ledger_before_"
-                f"hash != previous log ({prev_path}) "
-                "ledger_after_hash in content order; refusing "
-                "to start")
+                f"hash != previous log ({prev_path}) effective "
+                "ledger-after hash (receipt ledger_after_payment "
+                "for set rounds, ownership ledger_after otherwise) "
+                "in content order; refusing to start")
     if not logs:
         if not ledger.owners and not ledger.best_paid:
             return {"reconcile": "no_round_logs_fresh_install",
@@ -410,8 +578,12 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                 "acknowledge_missing_history_reason": reason}
     last_path, last = logs[-1]
     current = ledger.ledger_hash()
+    receipt = _read_receipt(last_path)
+    receipt_path = last_path[:-len(".json")] + ".weights.json"
     if current == last["ledger_before_hash"] \
             and current != last["ledger_after_hash"]:
+        # Crash after log, before ownership-ledger save: weights
+        # provably never set (payment runs only after the save).
         recovered = ClaimLedger.from_dict(last["ledger_after"])
         recovered.save(ledger_path)
         if ClaimLedger.load(ledger_path).ledger_hash() != \
@@ -420,13 +592,46 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                 "ledger recovery from round log did not verify; "
                 "refusing to start")
         ledger.owners = recovered.owners
+        ledger.best_paid = recovered.best_paid
         return {"reconcile": "recovered_ledger_from_log",
                 "round_id": last.get("round_id"),
                 "weights_were_set": False,
                 "ledger_owners": len(ledger.owners)}
-    if current == last["ledger_after_hash"]:
-        receipt = last_path[:-len(".json")] + ".weights.json"
-        if os.path.exists(receipt):
+    if receipt is not None and receipt.get("status") == "set" \
+            and isinstance(receipt.get("ledger_after_payment_hash"),
+                           str):
+        after_payment_hash = _effective_after_hash(last_path, last)
+        if current == after_payment_hash:
+            return {"reconcile": "clean",
+                    "round_id": last.get("round_id"),
+                    "ledger_owners": len(ledger.owners)}
+        if current == last["ledger_after_hash"]:
+            # Crash after set_weights + receipt, before the
+            # best-paid ledger save (fix round 7 order). The
+            # receipt embeds the exact post-payment ledger;
+            # recover it — weights WERE set.
+            recovered = ClaimLedger.from_dict(
+                receipt.get("ledger_after_payment"))
+            recovered.save(ledger_path)
+            if ClaimLedger.load(ledger_path).ledger_hash() != \
+                    after_payment_hash:
+                raise SystemExit(
+                    "best-paid recovery from weights receipt did "
+                    "not verify; refusing to start")
+            ledger.owners = recovered.owners
+            ledger.best_paid = recovered.best_paid
+            return {"reconcile": "recovered_best_paid_from_receipt",
+                    "round_id": last.get("round_id"),
+                    "weights_were_set": True,
+                    "ledger_owners": len(ledger.owners)}
+    if current == last["ledger_after_hash"] \
+            or current == _expected_after_payment(last).ledger_hash():
+        if receipt is not None:
+            # Not-sent receipt (rate-limited / no payable uids):
+            # ownership recorded, no paid record, clean. A "set"
+            # receipt without ledger_after_payment is a pre-fix7
+            # receipt whose ledger_after already included the
+            # record; also clean at ledger_after.
             return {"reconcile": "clean",
                     "round_id": last.get("round_id"),
                     "ledger_owners": len(ledger.owners)}
@@ -434,7 +639,7 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
             raise SystemExit(
                 f"last round {last.get('round_id')!r} persisted its "
                 "log+ledger but has no weights receipt "
-                f"({receipt}): set_weights may or may not have "
+                f"({receipt_path}): set_weights may or may not have "
                 "landed before a crash. Check the chain, then "
                 "restart with --acknowledge-unreceipted-round. "
                 "Refusing to score on an unverified payment state")
@@ -442,23 +647,33 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                 "round_id": last.get("round_id"),
                 "ledger_owners": len(ledger.owners)}
     raise SystemExit(
-        "claim ledger matches neither ledger_before nor "
-        f"ledger_after of last round log {last_path}; ownership "
-        "state has diverged — refusing to start until the "
-        "operator reconciles it explicitly")
+        "claim ledger matches neither ledger_before, ownership "
+        "ledger_after, nor ledger_after_payment of last round log "
+        f"{last_path}; ownership state has diverged — refusing "
+        "to start until the operator reconciles it explicitly")
 
 
 def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
                    log_dir: str, round_id: str,
                    set_weights_fn) -> dict:
-    """Persist-then-pay, fail-closed (fix round 4, blocker G).
+    """Persist-then-pay, fail-closed (fix round 4, blocker G;
+    ownership/record split fix round 7).
 
-    Order: (1) round log atomically — it embeds ledger_before/
-    after, so it is the write-ahead record; (2) ledger absorb +
-    atomic save; (3) set_weights via callback; (4) weights
-    receipt. Any failure in (1)/(2) raises PersistenceError and
-    set_weights is NEVER called. A failure in (3)/(4) propagates:
-    log+ledger are already consistent, and startup reconciliation
+    Order: (1) round log atomically — embeds ledger_before and
+    ownership-only ledger_after, the write-ahead record;
+    (2) ownership absorb + atomic save; (3) set_weights via
+    callback; (4) weights receipt; (5) ONLY on set success,
+    best-paid record absorb + save (receipt already embeds
+    ledger_after_payment, so a crash between (4) and (5)
+    recovers from the receipt at startup). Any failure in
+    (1)/(2) raises PersistenceError and set_weights is NEVER
+    called. Provably-not-sent outcomes (RateLimitedNotSent,
+    NoPayableUidsNotSent) complete the round with a not-sent
+    receipt: ownership STAYS recorded (revealed claim; cancelling
+    would let a copycat steal the fingerprint), the best-paid
+    record is NOT born (no phantom bar from an unpaid round —
+    stale-record griefing). Unknown failures propagate: log+
+    ownership ledger are consistent, startup reconciliation
     detects the missing receipt instead of paying blind."""
     # Fail-closed on missing log dir (fix round 6): --log-dir ""
     # previously skipped the round log AND receipt entirely and
@@ -471,13 +686,15 @@ def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
             "(pass --log-dir)")
     log_path = os.path.join(os.path.abspath(log_dir),
                             f"{round_id}.json")
+    receipt_path = log_path[:-len(".json")] + ".weights.json"
     try:
         atomic_write_json(log_path, result.log)
     except (OSError, ValueError) as e:
         raise PersistenceError(
             f"round log write failed ({e}); weights NOT set") \
             from e
-    ledger.absorb(result.adjudications, only_paid=True)
+    ledger.absorb(result.adjudications, only_paid=True,
+                  include_best_paid=False)
     try:
         ledger.save(ledger_path)
     except OSError as e:
@@ -492,38 +709,77 @@ def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
             "ledger_after_hash; weights NOT set")
     try:
         receipt = set_weights_fn(result.weights)
-    except RateLimitedNotSent as e:
-        # Provably not sent (SDK pre-check). Record a receipt so
-        # startup reconciliation stays clean, complete the round
-        # WITHOUT killing the process. Ownership/best-paid record
-        # deliberately STAY recorded (ledger already persisted):
-        # the claim is revealed, so cancelling ownership would
-        # let a copycat steal the fingerprint during the
-        # rate-limit window; the originator keeps its rights and
-        # is paid on resubmission next round (record-holder
-        # exemption), while this round's weights simply never
-        # landed and previous on-chain weights stand.
-        atomic_write_json(
-            log_path[:-len(".json")] + ".weights.json",
-            {"round_id": round_id,
-             "status": "rate_limited_not_sent",
-             "ledger_after_hash": result.log["ledger_after_hash"],
-             "weights": result.weights,
-             "rate_limit_state": e.state,
-             "ownership_recorded": True})
-        return {"log_path": log_path, "ledger_path": ledger_path,
-                "weights_set": False,
-                "status": "rate_limited_not_sent",
-                "rate_limit_state": e.state}
+    except (RateLimitedNotSent, NoPayableUidsNotSent) as e:
+        # Provably not sent. Record a receipt so startup
+        # reconciliation stays clean, complete the round WITHOUT
+        # killing the process. Ownership deliberately STAYS
+        # recorded (ledger already persisted): the claim is
+        # revealed, so cancelling ownership would let a copycat
+        # steal the fingerprint during the rate-limit window; the
+        # originator keeps its rights and is paid on resubmission
+        # next round, while this round's weights simply never
+        # landed and previous on-chain weights stand. The
+        # best-paid δ record is NOT recorded (fix round 7): it is
+        # a paid record, and nobody was paid.
+        status = ("rate_limited_not_sent"
+                  if isinstance(e, RateLimitedNotSent)
+                  else "not_sent_no_payable_uids")
+        body = {"round_id": round_id,
+                "status": status,
+                "ledger_after_hash": result.log["ledger_after_hash"],
+                "ledger_after_payment": result.ledger_after,
+                "ledger_after_payment_hash":
+                    result.log["ledger_after_hash"],
+                "weights": result.weights,
+                "ownership_recorded": True,
+                "best_paid_recorded": False}
+        if isinstance(e, RateLimitedNotSent):
+            body["rate_limit_state"] = e.state
+        atomic_write_json(receipt_path, body)
+        outcome = {"log_path": log_path, "ledger_path": ledger_path,
+                   "weights_set": False, "status": status,
+                   "best_paid_recorded": False}
+        if isinstance(e, RateLimitedNotSent):
+            outcome["rate_limit_state"] = e.state
+        return outcome
+    after_payment = result.ledger_after_payment \
+        or result.ledger_after
+    after_payment_hash = ClaimLedger.from_dict(
+        after_payment).ledger_hash()
     atomic_write_json(
-        log_path[:-len(".json")] + ".weights.json",
+        receipt_path,
         {"round_id": round_id,
          "status": "set",
          "ledger_after_hash": result.log["ledger_after_hash"],
+         "ledger_after_payment": after_payment,
+         "ledger_after_payment_hash": after_payment_hash,
          "weights": result.weights,
+         "ownership_recorded": True,
+         "best_paid_recorded": True,
          "set_weights_response": repr(receipt)[:512]})
+    # Weights landed: NOW the best-paid record is born. Receipt
+    # is already on disk embedding ledger_after_payment, so a
+    # save failure here is recoverable at startup from the
+    # receipt — but it must still stop the process loudly
+    # (RuntimeError -> live SystemExit(4)), never score on with
+    # an in-memory ledger the disk does not have.
+    ledger.record_best_paid(result.adjudications)
+    try:
+        ledger.save(ledger_path)
+    except OSError as e:
+        raise RuntimeError(
+            f"best-paid ledger save failed after weights set "
+            f"({e}); receipt {receipt_path} embeds "
+            "ledger_after_payment for startup recovery") from e
+    if ClaimLedger.load(ledger_path).ledger_hash() != \
+            after_payment_hash:
+        raise RuntimeError(
+            "persisted ledger does not match receipt "
+            "ledger_after_payment_hash after weights set; "
+            "startup reconciliation will refuse/recover")
     return {"log_path": log_path, "ledger_path": ledger_path,
-            "weights_set": True, "status": "set"}
+            "weights_set": True, "status": "set",
+            "best_paid_recorded": True}
 
 
 def mock_round(mechanism: str) -> None:
@@ -675,6 +931,11 @@ def live(args) -> None:
                         timestamp=time.strftime(
                             "%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             claims, claim_commitments, claim_order = [], [], []
+            # Round-shared aggregate reveal budget (fix round 7):
+            # caps processed claims / parsed bytes across ALL
+            # (class, budget) batches of this round.
+            batch_budget = {"processed": 0, "bytes": 0,
+                            "ignored_excess": 0}
             for attack_class in ATTACK_CLASSES:
                 for budget in budgets:
                     reveals = dendrite.query(axons, AttackReveal(
@@ -687,7 +948,8 @@ def live(args) -> None:
                         mechanism=pkg.name, round_id=round_id,
                         block=subtensor.block,
                         timestamp=time.strftime(
-                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        batch_budget=batch_budget)
             if claims:
                 miner_ids = sorted({c.miner_id for c in claims})
                 burn_uid = args.burn_hotkey or ""
@@ -720,6 +982,8 @@ def live(args) -> None:
                     "burn": result.burn,
                     "champion_family": result.champion_family,
                     "baseline_hash": result.baseline_hash,
+                    "ignored_excess_reveals":
+                        batch_budget["ignored_excess"],
                     "weights": weights,
                 }), flush=True)
                 board.update({m: weights.get(m, 0.0) for m in miner_ids})
@@ -730,30 +994,18 @@ def live(args) -> None:
                         w.append(weight)
 
                 def _set_weights(_weights, _uids=uids, _w=w):
-                    if not _uids:
-                        return "no payable uids; nothing set"
-                    # Rate-limit pre-check with the SDK's own
-                    # methods (fix round 6): if rate-limited, the
-                    # SDK would not attempt the extrinsic at all,
-                    # so this is provably not-sent — complete the
-                    # round with a rate_limited_not_sent receipt
-                    # instead of SystemExit(4) + manual ack.
+                    # Extracted call site (fix round 7):
+                    # set_weights_with_precheck owns the order —
+                    # no-payable-uids / rate-limit pre-check
+                    # provably-not-sent BEFORE any extrinsic;
+                    # success=False after pre-check = unknown.
                     own_uid = (metagraph.hotkeys.index(
                         wallet.hotkey.ss58_address)
                         if wallet.hotkey.ss58_address
                         in metagraph.hotkeys else None)
-                    if own_uid is not None:
-                        state = weights_rate_limit_state(
-                            subtensor, args.netuid, own_uid)
-                        if state is not None and state["rate_limited"]:
-                            raise RateLimitedNotSent(state)
-                    resp = subtensor.set_weights(
-                        wallet=wallet, netuid=args.netuid,
-                        uids=_uids, weights=_w,
-                        wait_for_inclusion=False)
-                    if getattr(resp, "success", True) is False:
-                        raise RuntimeError(
-                            f"set_weights rejected: {resp!r}")
+                    resp = set_weights_with_precheck(
+                        subtensor, wallet, args.netuid, own_uid,
+                        _uids, _w, wait_for_inclusion=False)
                     print(json.dumps({
                         "round": round_id, "set_weights_uids": _uids,
                         "set_weights": _w,
@@ -769,15 +1021,17 @@ def live(args) -> None:
                     outcome = finalize_round(
                         result, ledger, ledger_path,
                         log_dir, round_id, _set_weights)
-                    if outcome.get("status") == \
-                            "rate_limited_not_sent":
+                    if outcome.get("status") in (
+                            "rate_limited_not_sent",
+                            "not_sent_no_payable_uids"):
                         print(json.dumps({
                             "round": round_id,
-                            "status": "rate_limited_not_sent",
+                            "status": outcome["status"],
                             "rate_limit_state":
-                                outcome["rate_limit_state"],
+                                outcome.get("rate_limit_state"),
                             "weights_set": False,
                             "ownership_recorded": True,
+                            "best_paid_recorded": False,
                             "action": "round complete; previous "
                                       "on-chain weights stand; "
                                       "resubmission next round "

@@ -43,7 +43,16 @@ and a different hotkey is paid for the same mechanism+class only
 if its measured U beats the best previously paid U by at least
 1%. Jitter that genuinely raises U by >=1% remains payable —
 that is a measured improvement. Exact executed-parameter copies
-are duplicate/replay zero.
+are duplicate/replay zero. The 1% gate is cross-round only
+(known limitation, measured): first-round variant spray with no
+prior record still shares via novelty decay (originator first +
+10 variants: originator 50.13%, spray 49.87%; spray first:
+99.95% spray) — near-copy is not solved for round one, and an
+intra-round gate is roadmap before live emission. The best-paid
+record is born only when weights actually land on chain: a
+rate-limited round records fingerprint ownership but no paid
+record, so resubmitting after the window is how the originator
+gets paid and sets the record.
 
 Set your parameters per class with `GAUNTLET_STRATEGY_PARAMS_JSON`
 (your env wins over any validator suggestion):

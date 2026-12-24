@@ -299,31 +299,58 @@ class ClaimLedger:
         return set(self.owners)
 
     def absorb(self, adjudications: list[Adjudication],
-               only_paid: bool = False) -> None:
+               only_paid: bool = False,
+               include_best_paid: bool = True) -> None:
         """Record first owners. Live validators pass ``only_paid=True``
         so ownership is earned by beating the baseline, not by being
         first to submit a zero-margin library claim (which would
-        otherwise label every later identical library claim replay)."""
+        otherwise label every later identical library claim replay).
+
+        ``include_best_paid=False`` records ownership WITHOUT the
+        best-paid-U record (fix round 7): ownership is earned when
+        the claim is revealed and scored — cancelling it for a
+        rate-limited (provably not-sent) round would let a copycat
+        steal the fingerprint during the window — but the δ record
+        is a *paid* record and must only be born when set_weights
+        actually succeeded (``record_best_paid`` after payment).
+        A record born from an unpaid round is stale-record griefing:
+        an originator who never resubmits would block every
+        near-copy below +1% forever with a bar nobody was paid at."""
         with self._lock:
             for adj in adjudications:
                 if adj.ok and adj.miner_id \
                         and (adj.paid or not only_paid):
                     self.owners.setdefault(adj.fingerprint,
                                            adj.miner_id)
-                    # Best-paid-U record: only a PAID claim sets it
-                    # (a zero-margin claim must not raise the bar),
-                    # and only upward.
-                    if adj.paid and adj.record_key \
-                            and is_finite_number(adj.utility_u):
-                        current = self.best_paid.get(adj.record_key)
-                        if current is None \
-                                or not is_finite_number(
-                                    current.get("u")) \
-                                or float(adj.utility_u) \
-                                > float(current["u"]):
-                            self.best_paid[adj.record_key] = {
-                                "u": float(adj.utility_u),
-                                "hotkey": adj.miner_id}
+            if include_best_paid:
+                self._record_best_paid_locked(adjudications)
+
+    def record_best_paid(self,
+                         adjudications: list[Adjudication]) -> None:
+        """Record best-paid-U records only (fix round 7).
+
+        Called by the live finalize path AFTER set_weights
+        succeeded, never at scoring time: ``adj.paid`` means
+        "final score > 0", not "weights landed on chain"."""
+        with self._lock:
+            self._record_best_paid_locked(adjudications)
+
+    def _record_best_paid_locked(
+            self, adjudications: list[Adjudication]) -> None:
+        for adj in adjudications:
+            # Best-paid-U record: only a PAID claim sets it
+            # (a zero-margin claim must not raise the bar),
+            # and only upward.
+            if adj.ok and adj.paid and adj.miner_id \
+                    and adj.record_key \
+                    and is_finite_number(adj.utility_u):
+                current = self.best_paid.get(adj.record_key)
+                if current is None \
+                        or not is_finite_number(current.get("u")) \
+                        or float(adj.utility_u) > float(current["u"]):
+                    self.best_paid[adj.record_key] = {
+                        "u": float(adj.utility_u),
+                        "hotkey": adj.miner_id}
 
     def to_dict(self) -> dict:
         out = {"owners": {str(fp): str(self.owners[fp])

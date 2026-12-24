@@ -155,6 +155,7 @@ def test_b_multi_knob_tuning_beyond_grid_still_paid_disclosed():
 def test_c_same_miner_repeats_strategy_three_rounds_paid_and_verifies():
     ledger = ClaimLedger()
     logs = []
+    results = []
     for i in (1, 2, 3):
         rid = f"r{i}"
         claim = make_claim(rid, "hotkeyA", NAIVE, "sybil", 50.0,
@@ -167,10 +168,18 @@ def test_c_same_miner_repeats_strategy_three_rounds_paid_and_verifies():
         verdict = verify_round_log(copy.deepcopy(result.log))
         assert verdict["ok"] is True, (rid, verdict["mismatches"])
         logs.append(result.log)
+        results.append(result)
+        # Manual absorb incl. best_paid simulates a PAID round
+        # (fix round 7 split: log ledger_after is ownership-only,
+        # the chain head after payment is ledger_after_payment,
+        # carried by the weights receipt in the live path).
         ledger.absorb(result.adjudications, only_paid=True)
-    # Ledger chains across consecutive round logs.
-    assert logs[0]["ledger_after_hash"] == logs[1]["ledger_before_hash"]
-    assert logs[1]["ledger_after_hash"] == logs[2]["ledger_before_hash"]
+    # Ledger chains across consecutive round logs via the
+    # after-payment head.
+    for prev, nxt in zip(results, logs[1:]):
+        head = ClaimLedger.from_dict(
+            prev.ledger_after_payment).ledger_hash()
+        assert head == nxt["ledger_before_hash"]
     assert list(logs[2]["ledger_after"]["owners"].values()) == ["hotkeyA"]
 
 

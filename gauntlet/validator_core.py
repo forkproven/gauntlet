@@ -67,8 +67,10 @@ prior ledger) is checked for internal consistency and hash
 integrity, not authenticity: proving the log really came from that
 validator at that block needs a signature/chain anchor, which is
 not implemented today. Consecutive logs chain through the ledger:
-round N's ``ledger_after_hash`` must equal round N+1's
-``ledger_before_hash``; the live validator persists that ledger to
+round N's effective ledger head (ownership-only
+``ledger_after_hash``, or the weights receipt's
+``ledger_after_payment_hash`` when weights were set — fix round
+7) must equal round N+1's ``ledger_before_hash``; the live validator persists that ledger to
 disk after every round (per-file atomic write; the log ->
 ledger -> chain -> receipt sequence is not one atomic
 transaction — startup reconciliation covers part of the crash
@@ -97,7 +99,7 @@ from .scoring import NOVELTY_DECAY
 
 CHAMPION_SHARE = 0.70
 TAIL_SHARE = 0.30
-LOG_VERSION = "gauntlet-round-log-v4"
+LOG_VERSION = "gauntlet-round-log-v5"
 
 _baseline_cache: dict[str, dict] = {}
 
@@ -235,7 +237,14 @@ class ValidatorRoundResult:
     commitments: list[str] = field(default_factory=list)
     commit_order: list[dict] = field(default_factory=list)
     ledger_before: dict = field(default_factory=dict)
+    # ledger_after = ownership absorbed, best-paid record NOT yet
+    # updated (fix round 7): the log is the scoring record, written
+    # before payment; the δ record is born only when set_weights
+    # succeeds, and the weights receipt carries
+    # ledger_after_payment. A rate-limited round therefore leaves
+    # ownership recorded with no phantom paid record.
     ledger_after: dict = field(default_factory=dict)
+    ledger_after_payment: dict = field(default_factory=dict)
     round_nonce: str = ""
     log: dict = field(default_factory=dict)
 
@@ -294,8 +303,11 @@ def score_validator_round(
     destination for a burn round. The ledger is snapshotted before
     scoring and embedded in the log; this function does not mutate
     the caller's ledger — callers absorb with
-    ``ledger.absorb(result.adjudications, only_paid=True)`` and
-    persist it (``ledger.save(path)``) after scoring.
+    ``ledger.absorb(result.adjudications, only_paid=True,
+    include_best_paid=False)``, persist it, set weights, and only
+    on payment success ``ledger.record_best_paid(...)`` + persist
+    again (fix round 7 ownership/record split; the live neuron's
+    finalize_round implements exactly this order).
     Malformed claims adjudicate zero with a recorded reason; one
     bad claim never crashes or skips the round for honest miners.
     """
@@ -350,7 +362,14 @@ def score_validator_round(
     # its standing strategy is exempt. Gated claims zero with a
     # recorded reason; they do not count for novelty. Intra-round
     # copies are handled by the fingerprint (compute_units
-    # excluded) + novelty/family cap; this gate is cross-round.
+    # excluded) + novelty/family cap; this gate is cross-round
+    # ONLY (fix round 7 known limitation, measured): variant spray
+    # in another dimension in the FIRST round, with no prior
+    # record, still shares via novelty decay — originator first +
+    # 10 work-jitter variants: originator 50.13%, spray collective
+    # 49.87%; spray first: spray 99.95%, originator 0.049%. An
+    # intra-round record gate is roadmap before live emission,
+    # not implemented; near-copy is NOT solved for round one.
     prior_best = (ledger.best_paid if ledger is not None else {})
     for claim, adj in zip(claims, adjudications):
         if not adj.ok:
@@ -435,7 +454,11 @@ def score_validator_round(
         raise ValueError("non-finite weight/score computed; "
                          "refusing to emit round weights")
     ledger_after_obj = ClaimLedger.from_dict(ledger_before)
-    ledger_after_obj.absorb(adjudications, only_paid=True)
+    ledger_after_obj.absorb(adjudications, only_paid=True,
+                            include_best_paid=False)
+    ledger_after_payment_obj = ClaimLedger.from_dict(
+        ledger_after_obj.to_dict())
+    ledger_after_payment_obj.record_best_paid(adjudications)
 
     result = ValidatorRoundResult(
         round_id=round_id, mechanism=pkg.name,
@@ -447,6 +470,7 @@ def score_validator_round(
         commitments=commitments, commit_order=order,
         ledger_before=ledger_before,
         ledger_after=ledger_after_obj.to_dict(),
+        ledger_after_payment=ledger_after_payment_obj.to_dict(),
         round_nonce=nonce)
     result.log = build_round_log(
         pkg, claims, commitments, result,
