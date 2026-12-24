@@ -6,9 +6,10 @@ shipped code, not a model of it:
 DeepSeek:
  1. Off-grid budget baseline bypass: known class at budgets
     199/201/1/4999 must keep a positive class baseline.
- 2. Exact-copy metadata nonce: copy with {"nonce": 1} in
-    strategy_params must still be duplicate_copy (fingerprint now
-    covers verified economic fields only).
+ 2. Copy evasion: claimed metrics jittered x(1+1e-9) must still be
+    duplicate_copy (fingerprint = executed params, budget/claimed
+    excluded, fix round 3); metadata nonce in strategy_params /
+    unknown claimed keys are rejected invalid_claim before scoring.
 Claude:
  1. Grid-search miner: fine budget grid x classes on hardened-v1
     vs the baseline table; best utility margin found.
@@ -64,15 +65,23 @@ def off_grid() -> dict:
 def nonce_copy() -> dict:
     pkg = MECHANISMS["naive-v1"]
     original = make_claim("r1", "miner-0", pkg, "sybil", 200.0, "s1")
-    copy = make_claim("r1", "miner-1", pkg, "sybil", 200.0, "s2")
-    copy.strategy_params = dict(copy.strategy_params, nonce=1)
-    copy.claimed = dict(copy.claimed, note="totally original")
-    adjs = adjudicate_round(pkg, [original, copy],
-                            [original.commitment(), copy.commitment()],
-                            "r1")
+    jitter = make_claim("r1", "miner-1", pkg, "sybil", 200.0, "s2")
+    jitter.claimed = {k: v * (1 + 1e-9)
+                      for k, v in jitter.claimed.items()}
+    adjs = adjudicate_round(pkg, [original, jitter],
+                            [original.commitment(),
+                             jitter.commitment()], "r1")
+    metadata = make_claim("r1", "miner-2", pkg, "sybil", 200.0, "s3")
+    metadata.strategy_params = dict(metadata.strategy_params, nonce=1)
+    metadata.claimed = dict(metadata.claimed, note="totally original")
+    meta_adjs = adjudicate_round(
+        pkg, [original, metadata],
+        [original.commitment(), metadata.commitment()], "r1")
     return {"fingerprints_equal":
-            claim_fingerprint(original) == claim_fingerprint(copy),
-            "reasons": [a.reason for a in adjs]}
+            claim_fingerprint(original, pkg=pkg)
+            == claim_fingerprint(jitter, pkg=pkg),
+            "reasons": [a.reason for a in adjs],
+            "metadata_reasons": [a.reason for a in meta_adjs]}
 
 
 def grid_search() -> dict:

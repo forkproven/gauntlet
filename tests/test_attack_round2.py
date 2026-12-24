@@ -71,9 +71,14 @@ def test_reference_model_agrees_with_harness():
     assert summary["false_positives_by_perturbation"]["spec"] == 0
     assert summary["false_positives_by_perturbation"]["fee_5pct"] == 0
     # Perturbation sensitivity is measured, not assumed away.
-    assert summary["paid_primary"] == 27
-    assert summary["false_positive_under_perturbation"] == 13
-    assert summary["dual_gate_retained_pct"] == 51.85
+    # Re-measured 24 Dec 2026 under the grid baseline: a claim 15%
+    # stronger than the library default clears the best
+    # single-knob/identity grid variant in only 6/36 cases (was
+    # 27/36 against the default-only baseline), and all 6 survive
+    # every perturbed accounting.
+    assert summary["paid_primary"] == 6
+    assert summary["false_positive_under_perturbation"] == 0
+    assert summary["dual_gate_retained_pct"] == 100.0
 
 
 def test_cost_externalization_blocked():

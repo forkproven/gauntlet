@@ -1,0 +1,33 @@
+name: tests
+
+on:
+  push:
+    branches: [main, fix-validator-live]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The deterministic core and the full test suite use only the
+      # standard library (bittensor is imported lazily, guarded, by
+      # the live neurons only), so CI installs pytest alone instead
+      # of the heavy SDK in requirements.txt.
+      - name: Install pytest
+        run: python -m pip install "pytest>=8.0"
+      - name: Run full test suite (0 failed, 0 skipped required)
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest tests/ -q -rs 2>&1 | tee pytest.log
+          if grep -qE '[1-9][0-9]* skipped' pytest.log; then
+            echo "Skipped tests are not allowed: the full suite must run."
+            exit 1
+          fi

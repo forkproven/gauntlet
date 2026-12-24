@@ -154,7 +154,8 @@ def _score_round(claims: list[dict], cfg: dict) -> dict[str, float]:
         if kind == "copier" and cfg["commit_reveal"]:
             continue  # commitment predates reveal; late copy rejected
         if claim["fingerprint"] in seen_fingerprints:
-            continue  # dedupe: identical paid once, earliest wins
+            continue  # dedupe: identical fingerprint paid once (order = fixture order here;
+            # live identical claims use validator_core nonce tie-break)
         seen_fingerprints.add(claim["fingerprint"])
         # --- novelty ---
         count = signature_count.get(claim["signature"], 0)

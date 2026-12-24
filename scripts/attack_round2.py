@@ -152,8 +152,12 @@ def simulator_validity() -> tuple[list[dict], dict]:
                 max_spec_diff = max(max_spec_diff,
                                     abs(primary - ref["spec"]))
                 # Miner claim: a variant 15% stronger than the public
-                # library at the same cost (the standard claim itself
-                # IS the baseline entry, margin exactly 0 by design).
+                # library default at the same cost. Since the 24 Dec
+                # grid baseline, the baseline entry is the best
+                # single-knob/identity variant, so +15% over the
+                # default usually still earns zero (paid_primary
+                # 27/36 -> 6/36 re-measured); the survivors are the
+                # claims whose improvement also clears the grid.
                 # The same 15% improvement is applied under every
                 # perturbed accounting; a false positive is a claim
                 # paid on harness numbers whose improvement does not

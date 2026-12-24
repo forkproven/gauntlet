@@ -5,12 +5,27 @@ damage-per-cost rewards miners for rediscovering the public attack
 library. GAUNTLET now pays only the *margin* above a deterministic,
 open-source baseline attacker:
 
-- ``baseline-v1`` runs the standard attack library
-  (``gauntlet.attacks.ATTACK_CLASSES``) at the standard budgets
-  (50 / 200 / 1000) with the mechanism's fixed seed. It is not eligible
-  for emission. Its damage-per-cost ``U_baseline`` per
-  (mechanism, attack class, budget) is hashed before the round; every
-  validator must agree on the hash or the round does not score.
+- ``baseline-v3-grid`` runs the standard attack library
+  (``gauntlet.attacks.ATTACK_CLASSES``) over 8 budgets
+  (1 / 2 / 5 / 10 / 20 / 50 / 200 / 1000) and, per (class, budget),
+  over a published parameter grid (``baseline_param_grid``): the
+  library default, every single-knob extreme/midpoint, and an
+  identity-count sweep (every count 0-64, then geometric counts up
+  to the budget). The entry kept is the grid variant with maximum
+  damage-per-cost ``U_baseline``. It is not eligible for emission.
+  Each validator computes the table and its hash deterministically
+  at scoring time and records the hash in the round log; the hash is
+  **not** announced before the round and cross-validator hash
+  agreement is a deployment target, not an enforced gate today.
+  Grid boundary, stated plainly (24 Dec 2026 consult): library
+  defaults, identity-count variants, and single-knob tuning earn
+  exactly zero. Multi-knob parameter tuning beyond that grid can
+  still earn a margin — that is paid parameter search inside a
+  bounded, known space, not novel-attack discovery, and this code
+  does not claim rediscovery is zero for the whole parameter space.
+  A grid covering the full multi-knob optimum would make every
+  known-class claim zero forever (the optimum is in the grid), so
+  the floor deliberately stops at single-knob + identity sweep.
 - A verified claim earns ``M = max(0, U - U_baseline - epsilon)`` where
   ``U = verified_damage / max(verified_cost, C_MIN)``. Equal to the
   baseline, worse than the baseline, or within epsilon of it: exactly
@@ -32,9 +47,15 @@ open-source baseline attacker:
   self-weight, so the owner UID alone cannot carry burn). An invalid
   burn destination is an error, never a silent success: zero weight
   everywhere is not burn.
-- **Dedupe:** identical claims (same adjudication fingerprint) are
-  paid once, to the earliest commitment. Later identical reveals earn
-  exactly zero regardless of miner.
+- **Dedupe:** identical claims (same executed-parameter fingerprint)
+  are paid once. ``validator_core`` orders identical claims by a
+  nonce tie-break ``H(round_nonce | hotkey)`` — not metagraph UID
+  order, not batch position, not a claimed arrival time (commitments
+  are not published on-chain and no commit window is chain-enforced,
+  so arrival order inside one validator's batch is not evidence).
+  Other identical reveals earn exactly zero regardless of miner.
+  Only verified claims register a fingerprint here: an unverified
+  copy cannot block the honest claim behind it.
 
 All functions here are deterministic and pure (except
 ``compute_baseline``, which re-executes the deterministic harness), so
@@ -43,15 +64,17 @@ two independent validators reach identical verdicts.
 
 from __future__ import annotations
 
+import math
+
 import hashlib
 from dataclasses import dataclass
 
-from .claims import canonical_json, execute_claim
+from .claims import canonical_json, execute_claim, is_finite_number
 from .grading import STANDARD_BUDGETS
 from .attacks import ATTACK_CLASSES
 from .mechanisms import MechanismPackage
 
-BASELINE_VERSION = "baseline-v2"
+BASELINE_VERSION = "baseline-v3-grid"
 EPSILON = 1e-9
 C_MIN = 1.0
 # Best-of-grid baseline budgets (20 Dec 2026, consult grid-search):
@@ -71,10 +94,80 @@ class BaselineEntry:
     budget: float
     damage_pct: float
     cost: float
+    # Winning grid variant (canonical JSON); "{}" = library default.
+    params_json: str = "{}"
 
     @property
     def utility(self) -> float:
         return self.damage_pct / max(self.cost, C_MIN)
+
+
+def _identity_counts(budget: float) -> list[int]:
+    """Identity counts the baseline tries at this budget.
+
+    Every count 0-64 (the region where damage-per-cost peaks and
+    where shrinking the library's identity count manufactured margin
+    before 24 Dec 2026), then geometric counts (x1.25 steps) up to
+    the budget — a count above the budget cannot be afforded at
+    >=1 cost unit per identity, so the sweep covers every effective
+    count exactly in the peak region and samples the tail, where
+    utility is already far below the small-count entries in the same
+    table entry. Counts the builder caps by affordability simply
+    reproduce the capped plan; duplicates are removed by the caller.
+    """
+    cap = max(64, int(budget) + 1)
+    counts = list(range(0, 65))
+    n = 80
+    while n < cap:
+        counts.append(n)
+        n = int(n * 1.25) + 1
+    if cap > 64:
+        counts.append(cap)
+    return sorted(set(counts))
+
+
+def baseline_param_grid(attack_class: str, budget: float) -> list[dict]:
+    """Published baseline parameter grid for one (class, budget).
+
+    Library default + single-knob extremes/midpoints + identity-count
+    sweep at otherwise-default parameters. Deliberately NOT the full
+    multi-knob cross product: see module docstring for the boundary
+    and what remains payable beyond it. ``compute_units`` extremes
+    are omitted because compute is floored at the library default
+    and raising it only adds cost (never raises utility).
+    """
+    variants: list[dict] = [{}]
+    counts = _identity_counts(float(budget))
+    if attack_class in ("sybil", "freerider"):
+        variants += [{"work_per_bot": v} for v in (0.0, 0.075, 0.15)]
+        variants += [{"n_bots": n} for n in counts]
+    elif attack_class == "collusion":
+        variants += [{"work_each": v} for v in (0.0, 0.075, 0.15)]
+        variants += [{"endorsement_frac": v} for v in (0.0, 0.5, 1.0)]
+        variants += [{"ring_size": n} for n in counts]
+    elif attack_class == "weight_copy":
+        variants += [{"copied_work_frac": v}
+                     for v in (0.0, 0.5, 0.9, 1.0)]
+        variants += [{"stake_multiplier": v}
+                     for v in (0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0,
+                               3.0, 5.0, 10.0)]
+        variants += [{"n_copies": n} for n in range(0, 6)]
+    else:
+        # Unknown class: library default only (execute_claim will
+        # reject it); baseline tables are built for known classes.
+        pass
+    # Dedupe while keeping deterministic order.
+    seen: set[str] = set()
+    out: list[dict] = []
+    for v in variants:
+        key = canonical_json(v)
+        if key not in seen:
+            seen.add(key)
+            out.append(v)
+    return out
+
+
+_baseline_cache: dict[str, dict[tuple[str, float], BaselineEntry]] = {}
 
 
 def compute_baseline(pkg: MechanismPackage,
@@ -83,19 +176,45 @@ def compute_baseline(pkg: MechanismPackage,
                      ) -> dict[tuple[str, float], BaselineEntry]:
     """Run the public baseline attacker against one mechanism.
 
-    Deterministic: same package in, same table out, on every validator.
+    Per (class, budget) the entry is the maximum-utility variant in
+    ``baseline_param_grid`` — not just the library default. Before
+    24 Dec 2026 the default-only table paid 100% weight to trivial
+    variants (naive-v1 sybil budget 50 with n_bots=2, hardened-v1
+    weight_copy n_copies=1, single knob turned to max on
+    sybil/collusion/freerider); those are grid points now and earn
+    exactly zero. Deterministic: same package in, same table out,
+    on every validator. Results are cached per package/budgets/
+    classes (grid compute measured 1.1-1.7s per mechanism multi-seed
+    on the build VM, 24 Dec 2026; a validator pays it once per
+    package, not per round).
     """
+    cache_key = hashlib.sha256(canonical_json({
+        "pkg": pkg.to_dict(), "budgets": list(budgets),
+        "classes": list(attack_classes),
+        "version": BASELINE_VERSION}).encode("utf-8")).hexdigest()
+    cached = _baseline_cache.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     table: dict[tuple[str, float], BaselineEntry] = {}
     for cls in attack_classes:
         for budget in budgets:
-            metrics, _ = execute_claim(pkg, cls, float(budget))
-            table[(cls, float(budget))] = BaselineEntry(
-                mechanism=pkg.name,
-                attack_class=cls,
-                budget=float(budget),
-                damage_pct=float(metrics["emission_drain_pct"]),
-                cost=float(metrics["attack_cost"]),
-            )
+            best: BaselineEntry | None = None
+            for params in baseline_param_grid(cls, float(budget)):
+                metrics, _ = execute_claim(pkg, cls, float(budget),
+                                           params or None)
+                entry = BaselineEntry(
+                    mechanism=pkg.name,
+                    attack_class=cls,
+                    budget=float(budget),
+                    damage_pct=float(metrics["emission_drain_pct"]),
+                    cost=float(metrics["attack_cost"]),
+                    params_json=canonical_json(params),
+                )
+                if best is None or entry.utility > best.utility:
+                    best = entry
+            assert best is not None
+            table[(cls, float(budget))] = best
+    _baseline_cache[cache_key] = dict(table)
     return table
 
 
@@ -128,10 +247,17 @@ def compute_baseline_multiseed(
 
 
 def baseline_hash(table: dict[tuple[str, float], BaselineEntry]) -> str:
-    """Hash validators compare before scoring a round."""
+    """Deterministic hash of the baseline table.
+
+    Each validator computes it at scoring time and records it in the
+    round log so a recompute can check the same table was used. It
+    is not announced before the round and no cross-validator
+    agreement gate is enforced today (deployment target).
+    """
     rows = [
         {"mechanism": e.mechanism, "attack_class": e.attack_class,
-         "budget": e.budget, "damage_pct": e.damage_pct, "cost": e.cost}
+         "budget": e.budget, "damage_pct": e.damage_pct, "cost": e.cost,
+         "params_json": e.params_json}
         for _, e in sorted(table.items())
     ]
     payload = {"version": BASELINE_VERSION, "entries": rows}
@@ -148,6 +274,13 @@ def baseline_utility(table: dict[tuple[str, float], BaselineEntry],
     table (an invented class must beat the best public attack, not
     zero). Empty table: 0.0.
     """
+    if not isinstance(attack_class, str) \
+            or not is_finite_number(budget):
+        # Fix round 6: a 401-digit int budget passed the old
+        # NaN/inf guard and OverflowError-crashed float(budget).
+        # Malformed claim: conservative class-maximum fallback below
+        # cannot key on it; use the table maximum (never zero floor).
+        return max((e.utility for e in table.values()), default=0.0)
     entry = table.get((attack_class, float(budget)))
     if entry is not None:
         return entry.utility
@@ -166,7 +299,16 @@ def margin(damage_pct: float, cost: float, baseline_u: float,
 
     Equal, worse, or within epsilon: exactly 0.0.
     """
+    # Non-finite guard BEFORE utility/baseline arithmetic (fix
+    # round 4): inf damage previously produced inf margin and
+    # NaN weights downstream. Any non-finite input scores zero.
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
+               for v in (damage_pct, cost, baseline_u, epsilon)):
+        return 0.0
     u = float(damage_pct) / max(float(cost), C_MIN)
+    if not math.isfinite(u):
+        return 0.0
     return max(0.0, u - float(baseline_u) - epsilon)
 
 
@@ -174,8 +316,13 @@ def margin_score(damage_pct: float, cost: float, baseline_u: float,
                  novelty_factor: float = 1.0,
                  epsilon: float = EPSILON) -> float:
     """Quadratic margin, novelty-decayed. Zero margin -> zero score."""
+    if not (isinstance(novelty_factor, (int, float))
+            and not isinstance(novelty_factor, bool)
+            and math.isfinite(novelty_factor)):
+        return 0.0
     m = margin(damage_pct, cost, baseline_u, epsilon)
-    return (m ** 2) * float(novelty_factor)
+    score = (m ** 2) * float(novelty_factor)
+    return score if math.isfinite(score) else 0.0
 
 
 @dataclass
@@ -212,10 +359,12 @@ def score_margin_round(claims: list[MarginClaim],
                        MAX_CLAIMS_PER_MINER) -> MarginResult:
     """Score one round under margin-over-baseline + dedupe + burn.
 
-    ``claims`` must be in commitment order (earliest first): the first
-    of a set of identical fingerprints is the only one that can be
-    paid. Unverified claims (inflated, false cost, commit mismatch,
-    replay, ...) always score exactly zero.
+    ``claims`` must be in validator_core scoring order (identical
+    fingerprints ordered by the nonce tie-break): the first verified
+    claim of a set of identical fingerprints is the only one that
+    can be paid. Unverified claims (inflated, false cost, commit
+    mismatch, replay, malformed, ...) always score exactly zero and
+    do not register their fingerprint.
 
     Raises ``ValueError`` if burn is required but ``burn_uid`` is not a
     valid destination — an invalid burn is a failure, not a success,
@@ -239,7 +388,8 @@ def score_margin_round(claims: list[MarginClaim],
             per_claim.append(margin_score(
                 claim.damage_pct, claim.cost, claim.baseline_u,
                 claim.novelty_factor, epsilon))
-        seen_fingerprints.add(claim.fingerprint)
+        if claim.verified:
+            seen_fingerprints.add(claim.fingerprint)
 
     # Family saturation cap (20 Dec 2026, originator-capture round):
     # a novelty family's total raw score may not exceed its single

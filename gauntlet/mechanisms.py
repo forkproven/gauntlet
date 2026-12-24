@@ -1,9 +1,12 @@
 """Mechanisms under test.
 
-A mechanism package is the unit a subnet designer submits to GAUNTLET:
+A mechanism package is the unit GAUNTLET tests. Today only the
+three shipped reference mechanisms below exist — there is no
+designer intake/submission path yet; a package is the format a
+designer mechanism would take once intake exists:
 scoring/payout rules + a simulated honest population + a fixed seed set.
 Three reference mechanisms ship with the repo, spanning the quality range a
-real designer would submit:
+real designer mechanism might have:
 
 - ``naive-v1``    — per-identity base share + raw-work share, no stake.
                     Expected to break badly under Sybil pressure.
