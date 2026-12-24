@@ -249,8 +249,12 @@ class ClaimLedger:
         the old or the new ledger, never a torn one. Before fix
         round 3 the live validator kept the ledger only in memory:
         a restart erased fingerprint ownership and broke the round
-        log hash chain."""
-        directory = os.path.dirname(os.path.abspath(path))
+        log hash chain. The target is canonicalised with
+        ``realpath`` (fix round 5) so saving through a symlink
+        alias updates the physical ledger instead of replacing
+        the symlink with a divergent second ledger file."""
+        path = os.path.realpath(path)
+        directory = os.path.dirname(path)
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=directory,
                                    prefix=".claim-ledger-",

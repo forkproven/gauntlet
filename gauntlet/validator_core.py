@@ -32,9 +32,14 @@ batch the sequence is just axon-list (metagraph UID) processing
 order, so the lowest UID always won identical claims and took the
 ledger ownership. Identical executed-parameter fingerprints are
 ordered by ``tie_break_key = SHA256(round_nonce | hotkey)``: the
-live validator's fresh per-round nonce makes the winner
-unpredictable before the round and independent of UID/batch
-position. This is single-validator ordering: two validators with
+live validator's fresh per-round nonce is unpredictable only
+until it is broadcast: the nonce travels in RoundTarget BEFORE
+commitment (miners derive salts from it), so after broadcast a
+miner can compute SHA256(nonce | hotkey) for every hotkey it
+controls and strategically pick which one submits an identical
+claim. The tie-break removes UID/batch-position advantage, not
+multi-hotkey selection advantage (roadmap: hash(nonce) commit +
+reveal-or-forfeit + shared nonce; not implemented). This is single-validator ordering: two validators with
 different nonces can pick different identical-claim winners, so
 multi-validator agreement needs a shared round nonce (deployment
 target, not implemented). Commitments are not published on-chain
@@ -63,7 +68,11 @@ validator at that block needs a signature/chain anchor, which is
 not implemented today. Consecutive logs chain through the ledger:
 round N's ``ledger_after_hash`` must equal round N+1's
 ``ledger_before_hash``; the live validator persists that ledger to
-disk atomically after every round so a restart keeps ownership.
+disk after every round (per-file atomic write; the log ->
+ledger -> chain -> receipt sequence is not one atomic
+transaction — startup reconciliation covers part of the crash
+windows and on-chain finality uncertainty remains) so a
+restart keeps ownership.
 
 Deterministic and stdlib-only, like the rest of the core.
 """
@@ -112,7 +121,9 @@ def tie_break_key(round_nonce: str, hotkey: str) -> str:
     """Deterministic identical-claim tie-break: SHA256(nonce|hotkey).
 
     Independent of metagraph UID and batch position; unpredictable
-    before the validator reveals its fresh round nonce; recomputable
+    only until the nonce is broadcast in RoundTarget, after which
+    any miner can compute this key for its own hotkeys (disclosed
+    multi-hotkey selection advantage); recomputable
     from the round log (nonce + hotkey are recorded). Single-
     validator ordering — see module docstring.
     """

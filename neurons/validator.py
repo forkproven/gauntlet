@@ -142,8 +142,16 @@ class PersistenceError(RuntimeError):
 
 def atomic_write_json(path: str, obj) -> None:
     """Write JSON atomically (temp in same dir + fsync + rename +
-    best-effort dir fsync), strict JSON (allow_nan=False)."""
-    directory = os.path.dirname(os.path.abspath(path))
+    best-effort dir fsync), strict JSON (allow_nan=False).
+
+    Atomicity is per file only: it does not make the multi-step
+    log -> ledger -> chain -> receipt sequence a single atomic
+    transaction (startup reconciliation covers part of the crash
+    windows; on-chain finality uncertainty remains). The target
+    is canonicalised with ``realpath`` so writing through a
+    symlink alias updates the physical file (fix round 5)."""
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".gauntlet-",
                                suffix=".tmp")
@@ -176,8 +184,12 @@ def acquire_ledger_lock(ledger_path: str):
     Held for the validator process lifetime (the returned fd must
     stay open). A second validator pointed at the same ledger is
     refused at startup instead of racing absorb/save and silently
-    overwriting ownership. Returns the lock fd."""
-    lock_path = os.path.abspath(ledger_path) + ".lock"
+    overwriting ownership. The path is canonicalised with
+    ``realpath`` first (fix round 5), so a symlink/alias to the
+    same physical ledger resolves to the same lock file instead
+    of a second, independent lock. Returns the lock fd."""
+    canonical = os.path.realpath(ledger_path)
+    lock_path = canonical + ".lock"
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -185,7 +197,7 @@ def acquire_ledger_lock(ledger_path: str):
     except OSError:
         os.close(fd)
         raise SystemExit(
-            f"claim ledger {os.path.abspath(ledger_path)} is already "
+            f"claim ledger {canonical} is already "
             f"locked by another validator process ({lock_path}); "
             "refusing to start a second writer on the same ledger")
     return fd
@@ -199,15 +211,42 @@ def _round_log_files(log_dir: str) -> list[str]:
              and not n.endswith(".weights.json")
              and n != "claim-ledger.json"
              and not n.startswith(".")]
-    paths = [os.path.join(log_dir, n) for n in names]
-    # Round ids are block-<n> live; mtime order is the write order
-    # and survives any naming scheme.
-    return sorted(paths, key=lambda p: (os.path.getmtime(p), p))
+    return [os.path.join(log_dir, n) for n in names]
+
+
+def _log_content_order(path: str, log: dict):
+    """Order key from the log's own contents, not filesystem mtime.
+
+    Fix round 5: mtime order breaks when logs are restored from a
+    backup (timestamps change) and can silently reorder history.
+    Prefer the recorded chain block, then a numeric ``block-<n>``
+    round id, then the recorded timestamp; mtime/path are only
+    the last-resort tie-break for logs carrying none of those.
+    If content order disagrees with the ledger hash chain,
+    reconcile_startup refuses — it never falls back to mtime
+    order to make a broken chain look consistent."""
+    block = log.get("block")
+    if isinstance(block, (int, float)) \
+            and not isinstance(block, bool) and block == block \
+            and abs(block) != float("inf"):
+        return (0, float(block), os.path.getmtime(path), path)
+    round_id = str(log.get("round_id") or "")
+    if round_id.startswith("block-"):
+        try:
+            return (0, float(int(round_id[len("block-"):], 10)),
+                    os.path.getmtime(path), path)
+        except ValueError:
+            pass
+    timestamp = log.get("timestamp")
+    if isinstance(timestamp, str) and timestamp:
+        return (1, timestamp, os.path.getmtime(path), path)
+    return (2, "", os.path.getmtime(path), path)
 
 
 def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                       log_dir: str, *,
-                      acknowledge_unreceipted: bool = False) -> dict:
+                      acknowledge_unreceipted: bool = False,
+                      acknowledge_missing_history: str = "") -> dict:
     """Verify ledger <-> round-log hash chain before scoring.
 
     finalize_round writes (1) round log, (2) ledger, (3) weights,
@@ -224,6 +263,16 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
     - ledger matches neither, or the log chain itself is broken
       (log N ledger_before != log N-1 ledger_after, or embedded
       ledger dicts do not hash to their stated hashes): refuse.
+    - NON-EMPTY ledger but NO round logs at all: refuse (fix
+      round 5, ChatGPT round-4 blocker). Before this, startup
+      only warned and scored on — deleting every log (or pointing
+      --log-dir at an empty/wrong directory) silently skipped
+      receipt and hash-chain verification while ownership
+      persisted. An empty ledger with no logs is a fresh install
+      and starts clean. The only way past a non-empty ledger
+      with missing history is the explicit operator flag
+      --acknowledge-missing-round-history "<reason>", recorded
+      in the startup output; it has no config/env default.
     """
     logs = []
     for path in _round_log_files(log_dir):
@@ -247,19 +296,46 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                     "not hash to ledger_"
                     f"{side}_hash; refusing to start on a broken "
                     "hash chain")
-        if logs and log["ledger_before_hash"] != \
-                logs[-1][1]["ledger_after_hash"]:
+        logs.append((path, log))
+    # Order by log contents (block / block-<n> round id /
+    # timestamp), mtime only as last-resort tie-break (fix round
+    # 5). Content order vs hash chain disagreement refuses below
+    # instead of reordering by mtime to hide it.
+    logs.sort(key=lambda item: _log_content_order(item[0], item[1]))
+    for (prev_path, prev), (path, log) in zip(logs, logs[1:]):
+        if log["ledger_before_hash"] != prev["ledger_after_hash"]:
             raise SystemExit(
                 f"round log chain broken at {path}: ledger_before_"
-                "hash != previous log ledger_after_hash; refusing "
+                f"hash != previous log ({prev_path}) "
+                "ledger_after_hash in content order; refusing "
                 "to start")
-        logs.append((path, log))
     if not logs:
-        return {"reconcile": "no_round_logs",
+        if not ledger.owners:
+            return {"reconcile": "no_round_logs_fresh_install",
+                    "ledger_owners": 0,
+                    "warning": None}
+        reason = (acknowledge_missing_history or "").strip()
+        if not reason:
+            raise SystemExit(
+                f"claim ledger {os.path.realpath(ledger_path)} "
+                f"holds {len(ledger.owners)} fingerprint "
+                f"owner(s) but log dir "
+                f"{os.path.realpath(log_dir) if log_dir else '(none)'} "
+                "contains no round logs: payment history, weights "
+                "receipts and the ledger hash chain cannot be "
+                "verified (logs deleted, or --log-dir pointing at "
+                "the wrong directory). Refusing to start. Restore "
+                "the round logs / fix --log-dir, or — only after "
+                "verifying the on-chain weights history — restart "
+                "with --acknowledge-missing-round-history "
+                "\"<reason>\"")
+        return {"reconcile": "missing_history_acknowledged",
                 "ledger_owners": len(ledger.owners),
-                "warning": ("non-empty ledger with no round logs to "
-                            "verify against" if ledger.owners
-                            else None)}
+                "warning": ("non-empty ledger started WITHOUT "
+                            "round-log history by explicit "
+                            "operator acknowledgement; receipt and "
+                            "hash-chain verification skipped"),
+                "acknowledge_missing_history_reason": reason}
     last_path, last = logs[-1]
     current = ledger.ledger_hash()
     if current == last["ledger_before_hash"] \
@@ -404,11 +480,13 @@ def live(args) -> None:
     _nw.get_external_ip = _primary_ip
     dendrite = bt.Dendrite(wallet=wallet)
     board = ScoreBoard()
-    # Absolute paths, resolved once at startup and printed: a cwd
+    # Canonical paths, resolved once at startup and printed: a cwd
     # change can never silently point the validator at a different
-    # (empty) ledger and reset fingerprint ownership (fix round 4).
-    log_dir = os.path.abspath(args.log_dir) if args.log_dir else ""
-    ledger_path = os.path.abspath(
+    # (empty) ledger and reset fingerprint ownership (fix round 4),
+    # and realpath collapses symlink aliases of the same physical
+    # ledger/log dir onto one lock and one history (fix round 5).
+    log_dir = os.path.realpath(args.log_dir) if args.log_dir else ""
+    ledger_path = os.path.realpath(
         args.ledger_path
         or os.path.join(log_dir or ".", "claim-ledger.json"))
     _ledger_lock_fd = acquire_ledger_lock(ledger_path)  # noqa: F841
@@ -421,7 +499,9 @@ def live(args) -> None:
             f"ownership — fix or move the file explicitly")
     reconcile = reconcile_startup(
         ledger, ledger_path, log_dir,
-        acknowledge_unreceipted=args.acknowledge_unreceipted_round)
+        acknowledge_unreceipted=args.acknowledge_unreceipted_round,
+        acknowledge_missing_history=(
+            args.acknowledge_missing_round_history))
     print(json.dumps({"ledger_path": ledger_path,
                       "log_dir": log_dir,
                       "ledger_lock": ledger_path + ".lock",
@@ -635,6 +715,18 @@ def main() -> None:
                          "on chain after a crash left log+ledger "
                          "persisted without a weights receipt; "
                          "without it startup refuses to score")
+    # Deliberately NO env/config default: missing round history
+    # with a non-empty ledger must never be auto-accepted by a
+    # stale environment variable (fix round 5). The operator
+    # types the flag + a reason, and both land in startup output.
+    ap.add_argument("--acknowledge-missing-round-history",
+                    metavar="REASON", default="",
+                    help="explicit operator acknowledgement, with "
+                         "a recorded reason, that the on-chain "
+                         "weights history was verified despite a "
+                         "non-empty claim ledger and NO round logs "
+                         "in --log-dir (logs deleted or wrong "
+                         "log dir); without it startup refuses")
     args = ap.parse_args()
     if args.mock or args.netuid is None:
         mock_round(args.mechanism)

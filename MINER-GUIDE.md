@@ -148,9 +148,12 @@ Optional env:
 Commitments are not published on-chain and no commit window is
 chain-enforced today; receipt sequence is validator-local audit
 metadata and does not decide identical claims (nonce tie-break
-above). Anti-collusion depends on an honest validator re-executing
-and publishing its log, bounded by single-validator ordering
-and no shared nonce today; Yuma sees only weights+stake. Keep the
+above). What exists today is anti-copy and replay resistance within
+the tested single-validator model, with disclosed Sybil and
+nonce-selection limitations — not an anti-collusion guarantee.
+It depends on an honest validator re-executing and publishing
+its log, bounded by single-validator ordering and no shared
+nonce today; Yuma sees only weights+stake. Keep the
 miner process up between commit and reveal — unrevealed claims
 live in memory. Live rounds are 0/5 (current build): this guide is
 onboarding for the first external-miner rounds, not evidence they
