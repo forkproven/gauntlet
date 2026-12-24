@@ -136,11 +136,13 @@ class AttackPlan:
         80.0% of emission against 2 honest miners under otherwise full
         defenses. Any param-based family key has a jitter boundary;
         the class does not. Tradeoff, accepted deliberately: genuinely
-        distinct strategies within one class also decay each other —
-        the earliest commitment (the originator) keeps novelty 1.0
-        and is never harmed by later variants, which is the property
-        that matters. Exact copies remain duplicate_copy zero via the
-        adjudication fingerprint, which does include claimed metrics.
+        distinct strategies within one class also decay each other in
+        scoring order (identical fingerprints: round-nonce tie-break;
+        other claims: recorded sequence — single-validator ordering,
+        no on-chain arrival proof). The family cap bounds the total
+        regardless of that order. Exact executed-parameter copies
+        are duplicate_copy/replay zero via the adjudication
+        fingerprint, which excludes budget and claimed metrics.
         """
         return (self.attack_class,)
 
@@ -264,6 +266,11 @@ def build_attack(pkg: MechanismPackage, attack_class: str,
                  strategy_params: dict | None = None) -> AttackPlan:
     if attack_class not in BUILDERS:
         raise ValueError(f"unknown attack class: {attack_class}")
+    if (isinstance(budget, bool)
+            or not isinstance(budget, (int, float))
+            or not math.isfinite(float(budget))):
+        raise ValueError(f"budget must be a finite number, "
+                         f"got {budget!r:.80}")
     if not (0.0 <= float(budget) <= MAX_CLAIM_BUDGET):
         raise ValueError(
             f"budget {budget} outside [0, {MAX_CLAIM_BUDGET}]: "

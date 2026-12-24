@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""GAUNTLET P0 live rounds on testnet NetUID 688 (16 Dec 2026).
+"""GAUNTLET P0 rounds anchored to testnet NetUID 688 (16 Dec 2026).
+
+SAFETY GATE (24 Dec 2026 fix round 3): by default this script is
+DRY — it reads chain state and scores rounds locally, but sends NO
+chain transaction: no add_stake, no move_stake, no set_weights.
+The historical defaults (stake 0.005 TAO to validator1, move 1500
+alpha owner->validator1) only execute with the explicit opt-in
+``--i-understand-live-stake``. This script queries its OWN same-host
+miner1 axon over loopback and injects labelled cheat claims; it is
+not evidence of an external miner, external validator, or live
+round — external-miner evidence needs MINER-GUIDE onboarding plus
+published round logs and on-chain weights from the neuron path.
 
 Runs >=3 sequential rounds anchored to live chain blocks. Each round:
 
@@ -226,8 +237,11 @@ def axon_claims(st, netuid: int, pkg, round_id: str, miner_hotkey: str):
                 deserialize=False, timeout=20)
             for ax, resp in zip(axons, resps or []):
                 if getattr(resp, "claim_json", ""):
-                    core = json.loads(resp.claim_json)
-                    claim = Claim(salt=resp.salt, **core)
+                    try:
+                        core = json.loads(resp.claim_json)
+                        claim = Claim(salt=resp.salt, **core)
+                    except (ValueError, TypeError, KeyError):
+                        continue  # malformed own-miner reveal: skip pair
                     if claim.miner_id != ax.hotkey:
                         continue
                     claims.append(claim)
@@ -281,7 +295,7 @@ def injected_cheats(pkg, round_id: str, valid_claim: Claim,
     return cheats
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--netuid", type=int, default=688)
     ap.add_argument("--rounds", type=int, default=3)
@@ -296,7 +310,24 @@ def main() -> None:
                          "to clear the ~1000 stake-weight validator threshold; "
                          "owner UID is permit-exempt. 0 skips")
     ap.add_argument("--no-miner-subprocess", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--i-understand-live-stake", action="store_true",
+                    help="explicit opt-in for chain transactions "
+                         "(add_stake / move_stake / set_weights). "
+                         "Without it this script is dry: chain reads "
+                         "+ local scoring only, no transaction sent")
+    return ap
+
+
+def live_transactions_allowed(args) -> bool:
+    return bool(getattr(args, "i_understand_live_stake", False))
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    live_tx = live_transactions_allowed(args)
+    if not live_tx:
+        log("DRY RUN: no add_stake/move_stake/set_weights will be "
+            "sent (pass --i-understand-live-stake to opt in)")
 
     if not apply_proxy_route():
         raise SystemExit("proxy route failed to initialise")
@@ -331,10 +362,14 @@ def main() -> None:
         log(f"balance read failed: {e!r}")
     log(f"coldkey={coldkey} balance_tao={balance_before}")
 
-    stake_record = {"requested_tao": args.stake_validator1_tao, "attempted": False}
+    stake_record = {"requested_tao": args.stake_validator1_tao,
+                    "attempted": False, "live_transactions": live_tx}
     mg_rows = {r["hotkey"]: r for r in snapshots[0].get("metagraph", [])}
     v1_row = mg_rows.get(wallets["validator1"].hotkey.ss58_address, {})
-    if args.stake_validator1_tao > 0 and not v1_row.get("validator_permit"):
+    if not live_tx:
+        stake_record["skipped_reason"] = (
+            "dry run: --i-understand-live-stake not passed")
+    elif args.stake_validator1_tao > 0 and not v1_row.get("validator_permit"):
         if balance_before is not None and balance_before > args.stake_validator1_tao + 0.001:
             stake_record["attempted"] = True
             try:
@@ -366,7 +401,10 @@ def main() -> None:
         v1_stake = float(mg_now.S[v1_uid]) if v1_uid is not None else 0.0
         move_record.update({"owner_stake_before": owner_stake,
                             "validator1_stake_before": v1_stake})
-        if (args.move_alpha_to_validator1 > 0 and v1_stake < 1000.0
+        if not live_tx:
+            move_record["skipped_reason"] = (
+                "dry run: --i-understand-live-stake not passed")
+        elif (args.move_alpha_to_validator1 > 0 and v1_stake < 1000.0
                 and owner_stake > args.move_alpha_to_validator1 + 1000.0):
             move_record["attempted"] = True
             resp = st.move_stake(
@@ -459,6 +497,8 @@ def main() -> None:
                 "validators": {},
             }
             burn_hotkey = wallets["owner"].hotkey.ss58_address
+            import secrets as _secrets2
+            round_nonce = _secrets2.token_hex(16)
             for hotkey_name, label in VALIDATORS:
                 miner_ids = sorted({c.miner_id for c in claims})
                 vresult = score_validator_round(
@@ -466,10 +506,13 @@ def main() -> None:
                     miner_ids=miner_ids, burn_uid=burn_hotkey,
                     ledger=ledgers[label], commit_order=claim_order,
                     validator_hotkey=wallets[hotkey_name].hotkey.ss58_address,
+                    round_nonce=round_nonce,
                     block=block_start,
                     valid_uids=set(mg.hotkeys) | {burn_hotkey})
                 adjudications = vresult.adjudications
                 ledgers[label].absorb(adjudications, only_paid=True)
+                ledgers[label].save(os.path.join(
+                    outdir, f"ledger-{label}.json"))
                 weights = vresult.weights
                 with open(os.path.join(
                         outdir, f"round-{r}-{label}-log.json"), "w") as f:
@@ -486,8 +529,12 @@ def main() -> None:
                     w = [x / total for x in w]
                 block_before_submit = st.block
                 submit = {"uids": uids, "weights": w,
-                          "block_before_submit": block_before_submit}
-                if uids:
+                          "block_before_submit": block_before_submit,
+                          "live_transactions": live_tx}
+                if uids and not live_tx:
+                    submit["skipped_reason"] = (
+                        "dry run: --i-understand-live-stake not passed")
+                elif uids:
                     try:
                         resp = st.set_weights(
                             wallet=wallets[hotkey_name], netuid=args.netuid,
@@ -522,8 +569,12 @@ def main() -> None:
                         "validator": label, "validator_uid": v_uid,
                         "miner_id": c.miner_id, "claim_source": source,
                         "attack_class": c.attack_class, "budget": c.budget,
-                        "claimed_drain_pct": c.claimed.get("emission_drain_pct"),
-                        "claimed_attack_cost": c.claimed.get("attack_cost"),
+                        "claimed_drain_pct": (c.claimed.get(
+                            "emission_drain_pct")
+                            if isinstance(c.claimed, dict) else None),
+                        "claimed_attack_cost": (c.claimed.get(
+                            "attack_cost")
+                            if isinstance(c.claimed, dict) else None),
                         "reproduced_drain_pct": adj.verification.reproduced.get(
                             "emission_drain_pct"),
                         "reproduced_attack_cost": adj.verification.reproduced.get(

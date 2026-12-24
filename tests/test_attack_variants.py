@@ -7,7 +7,7 @@ miners under full defenses (LOCAL simulation, 30 rounds):
   novel_class_trivial    was 68.81% attacker (baseline_u = 0 rule);
                          conservative baseline fallback zeroes it
   claim_splitting        bounded by geometric novelty (< 2x family)
-  ring_commits_first     residual by design: commit order defines the
+  ring_commits_first     residual by design: fixture order defines the
                          originator; identical valid variants that
                          commit first ARE the first discovery
 """

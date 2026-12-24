@@ -31,20 +31,32 @@ published grid: library default + single-knob extremes/midpoints +
 identity-count sweep (`gauntlet/baseline.py: baseline_param_grid`).
 Submitting the library default, a reduced identity count, or one
 knob turned to max earns **exactly zero** (the round may burn).
-Multi-knob tuning beyond the grid is what gets paid — parameter
-search inside a bounded space, measured as margin over the grid.
+Multi-knob tuning beyond the grid is what gets paid — bounded
+parameter search inside a known space, measured as margin over the
+grid. It is **not** novel-attack discovery and is not claimed as
+such; e.g. the known profitable combination naive-v1 sybil budget
+50 `{n_bots: 2, work_per_bot: 0.15}` (U=1.475652 vs floor
+1.258152) is paid parameter search. Near-copies executing
+genuinely different parameters (work 0.15 -> 0.1499) likewise
+remain payable tuning under novelty decay/family cap; exact
+executed-parameter copies are duplicate/replay zero.
 
 Set your parameters per class with `GAUNTLET_STRATEGY_PARAMS_JSON`
 (your env wins over any validator suggestion):
 
 ```bash
 export GAUNTLET_STRATEGY_PARAMS_JSON='{
-  "sybil":     {"n_bots": 2, "work_per_bot": 0.15},
-  "collusion": {"ring_size": 4, "work_each": 0.15},
-  "freerider": {"n_bots": 2, "work_per_bot": 0.15},
-  "weight_copy": {"n_copies": 1, "copied_work_frac": 1.0,
-                  "stake_multiplier": 1.0}
+  "sybil":     {"n_bots": 12, "work_per_bot": 0.08},
+  "collusion": {"ring_size": 9, "work_each": 0.06,
+                "endorsement_frac": 0.7},
+  "freerider": {"n_bots": 20, "work_per_bot": 0.04},
+  "weight_copy": {"n_copies": 3, "copied_work_frac": 0.9,
+                  "stake_multiplier": 1.5}
 }'
+# Neutral format example only — these values are not a paid recipe.
+# Search offline against the public baseline grid (below); only a
+# positive margin over the grid floor can earn, and multi-knob
+# tuning that earns is bounded parameter search, not discovery.
 ```
 
 Whitelisted keys and ranges (`gauntlet/attacks.py:
@@ -88,8 +100,10 @@ Optional env:
 - `GAUNTLET_REVEAL_ALLOWLIST` — extra validator hotkeys allowed to
   fetch your reveals, comma-separated. By default reveals are
   served only to subnet validator-permit holders + owner UID 0
-  (refreshed from the metagraph every minute). Add a validator here
-  if its permit is still pending its first epoch.
+  (refreshed from the metagraph every minute). **While validator1's
+  permit is still pending verification (epoch block 8,729,480),
+  set `GAUNTLET_REVEAL_ALLOWLIST=<validator1_hotkey>`** or your
+  miner will refuse its reveal requests and earn zero.
 - `GAUNTLET_VIA_PROXY=1` — only if your egress is an HTTP proxy
   (see README testnet deployment note).
 
@@ -98,22 +112,39 @@ Optional env:
 1. Validator broadcasts target package + fresh nonce.
 2. Validator queries `AttackCommit` per (class, budget); your miner
    builds the claim with your params and returns the commitment.
-   The validator records receipt sequence/block/timestamp.
+   The validator records receipt sequence/block/timestamp as audit
+   metadata. Commitments are validator-local: not published
+   on-chain, no chain-enforced commit window.
 3. Validator queries `AttackReveal`; your miner serves claim + salt
    only to authorized validator hotkeys.
 4. Validator re-executes every claim, adjudicates (inflated /
-   replay-by-other-hotkey / duplicate / cost-inflation = zero with
-   reason), scores margin over the baseline grid, novelty ×0.5 per
-   prior verified claim in the family, family cap, champion/tail
-   70/30 across independent families, burn if nothing beats the
-   grid. Identical claims pay the earliest recorded commitment.
-5. First hotkey paid for a claim fingerprint owns it: you may
-   resubmit the same standing strategy in later rounds and keep
-   earning; another hotkey copying it gets `replay` zero.
+   replay-by-other-hotkey / duplicate / cost-inflation / malformed
+   `invalid_claim` = zero with reason; all claimed metrics are
+   required finite numbers), scores margin over the baseline grid,
+   novelty ×0.5 per prior verified claim in the family, family
+   cap, champion/tail 70/30 across independent families, burn if
+   scored claims exist and none beats the grid (a round with no
+   revealed claims sets no weights). Identical claims (same
+   executed-parameter fingerprint; budget/claimed numbers do not
+   distinguish them) pay once to the `SHA256(round_nonce|hotkey)`
+   tie-break winner — not the lowest UID, not batch position.
+   Single-validator ordering: another validator with a different
+   nonce may pick a different identical-claim winner.
+5. First hotkey paid for a fingerprint owns it (ledger persists on
+   the validator's disk across restarts): you may resubmit the
+   same standing strategy in later rounds and keep earning;
+   another hotkey copying the exact executed parameters gets
+   `replay` zero, even with jittered/empty claimed numbers or at a
+   different budget where the same plan executes.
 6. Every round log recomputes with
    `python3 scripts/verify_round.py <round-log.json>`.
 
 Commitments are not published on-chain and no commit window is
-chain-enforced today; commit order is the validator's recorded
-receipt sequence. Keep the miner process up between commit and
-reveal — unrevealed claims live in memory.
+chain-enforced today; receipt sequence is validator-local audit
+metadata and does not decide identical claims (nonce tie-break
+above). Anti-collusion depends on an honest validator re-executing
+and publishing its log; Yuma sees only weights+stake. Keep the
+miner process up between commit and reveal — unrevealed claims
+live in memory. Live rounds are 0/5 (current build): this guide is
+onboarding for the first external-miner rounds, not evidence they
+have happened.

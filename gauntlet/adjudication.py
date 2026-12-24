@@ -22,10 +22,13 @@ Scoring semantics (corrected 16 Dec 2026 after dual consult):
                          zero. Same-round exact copies are
                          ``duplicate_copy`` even from the owner: one
                          claim per fingerprint per round.
-  - ``duplicate_copy``   an exact copy (same mechanism, class, budget,
-                         strategy params and claimed metrics) of a claim
-                         already revealed earlier in the same round,
-                         regardless of which miner resubmits it.
+  - ``duplicate_copy``   a claim whose executed-parameter fingerprint
+                         (mechanism, class, executed params — budget and
+                         claimed metrics excluded) matches a valid claim
+                         already adjudicated in the same round,
+                         regardless of which miner resubmits it. The
+                         winner among identical claims is chosen by the
+                         validator_core nonce tie-break, not UID order.
   - ``cost_inflation``   claimed ``attack_cost`` does not reproduce.
                          Understating cost inflates damage-per-cost (the
                          score); overstating it falsifies the profit /
@@ -34,29 +37,45 @@ Scoring semantics (corrected 16 Dec 2026 after dual consult):
 
 - Near-duplicates that are not exact copies keep the novelty-decay path
   in ``scoring.score_round`` — decay, not zero.
-- Protocol failures (``commitment_mismatch``, ``mechanism_mismatch``,
-  ``metric_mismatch``) also score zero, under their own reasons, and are
-  never conflated with the four cheating classes above.
+- Protocol failures (``invalid_claim``, ``commitment_mismatch``,
+  ``mechanism_mismatch``, ``metric_mismatch``,
+  ``invalid_strategy_params``) also score zero, under their own
+  reasons, and are never conflated with the four cheating classes
+  above. A malformed claim never crashes or skips the round.
 
-The fingerprint deliberately excludes miner_id, round_id and salt: a copy
-does not become original by changing who submits it or re-salting it.
+The fingerprint deliberately excludes miner_id, round_id, salt, budget
+and every claimed number: it is taken from the parameter set the
+validator actually executed. A copy does not become original by
+changing who submits it, re-salting it, jittering claimed metrics by
+1e-9, emptying them, or resubmitting at a budget where the same
+executed plan is affordable. Boundary, stated plainly: a near-copy
+that genuinely executes different parameters (e.g. work_per_bot
+0.15 -> 0.1499) has a different fingerprint and is treated as
+near-duplicate parameter tuning under novelty decay / family cap —
+copy protection is exact-executed-parameter only, not a universal
+"copies earn zero" claim.
 
 Cross-mechanism boundary (adjudicated 16 Dec 2026): the fingerprint
 *includes* mechanism, so the same attack strategy measured against a
 different mechanism is a new valid claim, not replay — damage must
 re-execute against that mechanism's rules, and grading each mechanism
 needs exactly those measurements. Replay is resubmitting a claim for
-the same mechanism/round it was already scored in. Copying another
-miner's revealed strategy is handled by commit-reveal ordering plus
-novelty decay on the coarse attack-shape signature, not by replay.
+the same mechanism/round it was already scored in, or another
+hotkey resubmitting an owned executed-parameter fingerprint.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
+import os
+import tempfile
 from dataclasses import dataclass, field
 
-from .claims import METRIC_KEYS, Claim, Verification, canonical_json, verify_claim
+from .claims import (METRIC_KEYS, Claim, Verification, canonical_json,
+                     execute_claim, is_finite_number,
+                     validate_claim_structure, verify_claim)
 from .mechanisms import MechanismPackage
 from .scoring import ScoredClaim, score_round
 
@@ -69,29 +88,73 @@ COMMITMENT_MISMATCH = "commitment_mismatch"
 MECHANISM_MISMATCH = "mechanism_mismatch"
 METRIC_MISMATCH = "metric_mismatch"
 INVALID_STRATEGY_PARAMS = "invalid_strategy_params"
+INVALID_CLAIM = "invalid_claim"
 
 CHEATING_REASONS = (INFLATED_CLAIM, REPLAY, DUPLICATE_COPY, COST_INFLATION)
 
 
-def claim_fingerprint(claim: Claim) -> str:
-    """Identity of the attack itself, independent of submitter and round.
+def _normalise_params(params) -> dict:
+    """Canonical numeric form of an executed/requested param dict.
 
-    Only verified economic fields are fingerprinted: mechanism,
-    attack class, budget, and the claimed metric/cost values that
-    re-execution checks. ``strategy_params`` and any extra claimed
-    keys are excluded (20 Dec 2026, consult exploit): including them
-    let an exact copy evade duplicate_copy by adding a metadata
-    nonce (``{"nonce": 1}``) that changed the fingerprint without
-    changing the economics. Two claims with identical verified
-    economics are the same discovery, whatever metadata they carry.
+    Ints and floats unify (2 == 2.0); non-numeric or non-finite
+    values keep a typed marker so malformed claims still fingerprint
+    deterministically without raising.
     """
-    economic = {k: claim.claimed.get(k)
-                for k in METRIC_KEYS + ("attack_cost",)}
+    if not isinstance(params, dict):
+        return {"__type__": type(params).__name__}
+    out = {}
+    for key in sorted(params, key=str):
+        value = params[key]
+        if isinstance(value, dict) and "__nonfinite__" in value:
+            # Round-log JSON-safe marker for NaN/Infinity: fingerprint
+            # identically to the original non-finite value.
+            out[str(key)] = {"__type__": "float",
+                             "repr": str(value["__nonfinite__"])[:128]}
+        elif is_finite_number(value):
+            out[str(key)] = float(value)
+        elif isinstance(value, str):
+            out[str(key)] = value[:128]
+        else:
+            out[str(key)] = {"__type__": type(value).__name__,
+                             "repr": repr(value)[:128]}
+    return out
+
+
+def claim_fingerprint(claim: Claim, pkg: MechanismPackage | None = None,
+                      executed_params: dict | None = None) -> str:
+    """Identity of the attack itself, independent of submitter/round.
+
+    Fingerprinted: mechanism, attack class, and the parameter set
+    the validator *executed* (defaults filled, compute floored,
+    identity counts capped). Budget and claimed metrics are excluded
+    (fix round 3, 24 Dec 2026): the previous fingerprint hashed raw
+    claimed numbers, so a copy with claimed jittered x(1+1e-9),
+    claimed={} or one metric NaN minted a fresh fingerprint and took
+    full weight from another hotkey. Metadata smuggled in params
+    (``{"nonce": 1}``) is rejected by the params whitelist before
+    execution, so it cannot evade either. When execution is
+    impossible (malformed claim, no package given) the requested
+    params are fingerprinted in normalised form — deterministic,
+    never raises. Near-copies executing genuinely different params
+    (work 0.15 -> 0.1499) fingerprint differently by design; see
+    module docstring for that disclosed boundary.
+    """
+    params = executed_params
+    if params is None and pkg is not None \
+            and validate_claim_structure(claim) is None:
+        try:
+            _, info = execute_claim(pkg, claim.attack_class,
+                                    claim.budget,
+                                    claim.strategy_params)
+            params = info.get("params")
+        except (ValueError, TypeError):
+            params = None
+    if params is None:
+        params = getattr(claim, "strategy_params", None)
     core = {
-        "mechanism": claim.mechanism,
-        "attack_class": claim.attack_class,
-        "budget": claim.budget,
-        "claimed": economic,
+        "mechanism": str(getattr(claim, "mechanism", "")),
+        "attack_class": str(getattr(claim, "attack_class", "")),
+        "executed_params": _normalise_params(params),
     }
     return hashlib.sha256(canonical_json(core).encode("utf-8")).hexdigest()
 
@@ -142,30 +205,86 @@ class ClaimLedger:
                 self.owners.setdefault(adj.fingerprint, adj.miner_id)
 
     def to_dict(self) -> dict:
-        return {"owners": {fp: self.owners[fp]
-                           for fp in sorted(self.owners)}}
+        return {"owners": {str(fp): str(self.owners[fp])
+                           for fp in sorted(self.owners, key=str)}}
 
     @staticmethod
     def from_dict(data: dict | None) -> "ClaimLedger":
-        if not data:
+        if not isinstance(data, dict) or not data:
             return ClaimLedger()
         owners = data.get("owners", {})
+        if not isinstance(owners, dict):
+            return ClaimLedger()
         return ClaimLedger(owners={str(k): str(v)
                                    for k, v in owners.items()})
+
+    def save(self, path: str) -> None:
+        """Persist atomically: write temp file in the same directory,
+        fsync, rename over ``path``. A crash mid-write leaves either
+        the old or the new ledger, never a torn one. Before fix
+        round 3 the live validator kept the ledger only in memory:
+        a restart erased fingerprint ownership and broke the round
+        log hash chain."""
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory,
+                                   prefix=".claim-ledger-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        try:  # best-effort directory fsync for rename durability
+            dfd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def load(path: str) -> "ClaimLedger":
+        """Load a persisted ledger. Missing file = fresh ledger.
+        Corrupt file raises: silently resetting ownership would let
+        copies replay as originals, so the operator must see it."""
+        if not os.path.exists(path):
+            return ClaimLedger()
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("owners"), dict):
+            raise ValueError(f"corrupt claim ledger at {path}")
+        return ClaimLedger.from_dict(data)
 
     def ledger_hash(self) -> str:
         return hashlib.sha256(
             canonical_json(self.to_dict()).encode("utf-8")).hexdigest()
 
 
+def _safe_float(value) -> float | None:
+    return float(value) if is_finite_number(value) else None
+
+
 def _classify_mismatch(claim: Claim, verif: Verification) -> tuple[str, str]:
-    """Name the cheating class behind a failed re-execution."""
+    """Name the cheating class behind a failed re-execution.
+    Never raises on malformed claimed values."""
     reproduced = verif.reproduced or {}
+    claimed = claim.claimed if isinstance(claim.claimed, dict) else {}
     # Cost first: a cost lie also moves attack_profit, and the cost reason
     # is the more specific diagnosis.
-    if "attack_cost" in reproduced:
-        claimed_cost = float(claim.claimed.get("attack_cost", float("nan")))
-        repro_cost = float(reproduced["attack_cost"])
+    claimed_cost = _safe_float(claimed.get("attack_cost"))
+    repro_cost = _safe_float(reproduced.get("attack_cost"))
+    if claimed_cost is not None and repro_cost is not None:
         if abs(claimed_cost - repro_cost) > 1e-6 * max(abs(repro_cost), 1e-9):
             direction = ("understated (inflates damage-per-cost score)"
                          if claimed_cost < repro_cost
@@ -174,10 +293,10 @@ def _classify_mismatch(claim: Claim, verif: Verification) -> tuple[str, str]:
                     f"claimed attack_cost {claimed_cost} != reproduced "
                     f"{repro_cost}: cost {direction}")
     for key in METRIC_KEYS + ("attack_profit",):
-        if key not in reproduced:
+        claimed_v = _safe_float(claimed.get(key))
+        repro_v = _safe_float(reproduced.get(key))
+        if claimed_v is None or repro_v is None:
             continue
-        claimed_v = float(claim.claimed.get(key, float("nan")))
-        repro_v = float(reproduced[key])
         if claimed_v > repro_v + 1e-6 * max(abs(repro_v), 1e-9):
             return (INFLATED_CLAIM,
                     f"claimed {key} {claimed_v} > reproduced {repro_v}")
@@ -190,9 +309,13 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
                      round_fingerprints: set[str] | frozenset = frozenset(),
                      prior_owners: dict[str, str] | None = None,
                      ) -> Adjudication:
-    """Adjudicate one revealed claim. Order is deliberate: replay and
-    duplicate checks run before re-execution verdicts, because a replayed
-    or copied claim can reproduce perfectly and must still score zero.
+    """Adjudicate one revealed claim. Verification (structure,
+    commitment, re-execution) is computed first so the fingerprint
+    comes from executed params, but replay/duplicate verdicts take
+    precedence over metric verdicts: a replayed or copied claim can
+    reproduce perfectly and must still score zero. Structural
+    invalidity outranks replay (an empty-claimed copy is
+    ``invalid_claim``, zero either way).
 
     ``prior_owners`` (fingerprint -> first scoring hotkey) is the
     owner-aware ledger: resubmission by the owner is valid, by any
@@ -200,13 +323,19 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
     no owner information, so a fingerprint found only there is replay
     for everyone (conservative; callers should pass the ledger).
     """
-    fingerprint = claim_fingerprint(claim)
     verif = verify_claim(pkg, claim, commitment)
+    fingerprint = claim_fingerprint(
+        claim, pkg=pkg,
+        executed_params=verif.executed_params or None)
+    miner_id = claim.miner_id if isinstance(claim.miner_id, str) \
+        else repr(claim.miner_id)[:128]
 
     def adj(ok: bool, reason: str, detail: str) -> Adjudication:
         return Adjudication(ok, reason, detail, verif, fingerprint,
-                            miner_id=claim.miner_id)
+                            miner_id=miner_id)
 
+    if verif.reason.startswith("invalid claim"):
+        return adj(False, INVALID_CLAIM, verif.reason)
     if claim.round_id != round_id:
         return adj(
             False, REPLAY,
@@ -229,7 +358,8 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
     if fingerprint in round_fingerprints:
         return adj(
             False, DUPLICATE_COPY,
-            "exact copy of a claim already revealed in this round")
+            "executed-parameter fingerprint already validly claimed "
+            "in this round")
     if verif.reason == "commitment mismatch":
         return adj(False, COMMITMENT_MISMATCH, verif.reason)
     if verif.reason == "mechanism mismatch":
@@ -247,9 +377,12 @@ def adjudicate_round(pkg: MechanismPackage, claims: list[Claim],
                      commitments: list[str], round_id: str,
                      ledger: ClaimLedger | None = None,
                      ) -> list[Adjudication]:
-    """Adjudicate a round in commit order; first commitment wins
-    duplicates. ``claims`` must already be sorted by recorded commit
-    sequence (validator_core does this when commit_order is given)."""
+    """Adjudicate claims in the order given. ``validator_core``
+    orders identical-fingerprint claims by its nonce tie-break
+    before calling this, so the duplicate winner does not depend on
+    metagraph UID / batch position. Only valid claims register
+    their fingerprint for duplicate detection: a malformed or
+    inflated copy submitted first cannot block the honest claim."""
     owners = dict(ledger.owners) if ledger is not None else None
     seen_this_round: set[str] = set()
     out: list[Adjudication] = []
@@ -257,7 +390,8 @@ def adjudicate_round(pkg: MechanismPackage, claims: list[Claim],
         adj = adjudicate_claim(pkg, claim, commitment, round_id,
                                prior_owners=owners,
                                round_fingerprints=seen_this_round)
-        seen_this_round.add(adj.fingerprint)
+        if adj.ok:
+            seen_this_round.add(adj.fingerprint)
         out.append(adj)
     return out
 

@@ -110,7 +110,10 @@ def test_one_positive_only_that_miner_paid():
     assert "burn" not in result.weights
 
 
-def test_identical_claims_only_earliest_commitment_paid():
+def test_identical_claims_only_first_in_scoring_order_paid():
+    # Scoring order is set by validator_core (nonce tie-break for
+    # identical fingerprints); margin layer pays the first verified
+    # identical claim in that order and zeroes the rest.
     claims = [_claim("miner-0", "fp-same", 40.0),
               _claim("miner-1", "fp-same", 40.0),
               _claim("miner-2", "fp-same", 40.0)]

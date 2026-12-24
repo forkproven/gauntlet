@@ -26,9 +26,13 @@ def test_off_grid_budget_keeps_positive_class_baseline():
 
 
 def test_nonce_metadata_copy_is_duplicate():
+    # Fix round 3: claimed-jitter copy is duplicate_copy via the
+    # executed-parameter fingerprint; metadata-nonce copy is
+    # rejected invalid_claim (unknown claimed key / params key).
     out = nonce_copy()
     assert out["fingerprints_equal"] is True
     assert out["reasons"] == ["valid", "duplicate_copy"]
+    assert out["metadata_reasons"] == ["valid", "invalid_claim"]
 
 
 def test_grid_search_cannot_beat_best_of_grid_baseline():

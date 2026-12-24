@@ -14,8 +14,19 @@ Each round's recomputable log is written to --log-dir (verify with
 
 Modes:
   --mock   run the full round loop locally with no chain (demo / CI).
-  live     attach to a registered testnet netuid, run rounds per tempo and
-           set weights on chain.
+  live     attach to a registered testnet netuid, poll every 60s,
+           score a round when claims reveal, and set weights on
+           chain after a scored round (chain tempo / weights rate
+           limit still apply on chain; this loop does not claim to
+           set weights exactly per tempo). A round with no revealed
+           claims sets NO weights — previous weights stand; the burn
+           weight vector is set only when claims were scored and none
+           beat the baseline. Identical claims are ordered by the
+           round-nonce tie-break in validator_core, never by axon /
+           metagraph UID order. The replay ledger persists atomically
+           to --ledger-path (default <log-dir>/claim-ledger.json) and
+           is reloaded at startup, so restarts keep fingerprint
+           ownership and the round-log hash chain.
 """
 
 from __future__ import annotations
@@ -28,8 +39,92 @@ import time
 
 sys.path.insert(0, __file__.rsplit("/neurons/", 1)[0])
 
+from gauntlet.adjudication import ClaimLedger
+from gauntlet.claims import Claim
 from gauntlet.mechanisms import MECHANISMS
 from gauntlet.round import run_local_round
+from gauntlet.validator_core import commitment_key, score_validator_round
+
+
+def _placeholder_claim(axon_hotkey: str, mechanism: str,
+                       attack_class: str, budget: float,
+                       round_id: str, salt) -> Claim:
+    """Recorded zero for an unparseable/impersonating reveal.
+
+    Empty ``claimed`` adjudicates ``invalid_claim`` in the round log
+    instead of the reveal silently vanishing (or crashing the
+    validator)."""
+    return Claim(round_id=round_id, miner_id=str(axon_hotkey),
+                 mechanism=mechanism, attack_class=attack_class,
+                 budget=budget, strategy_params={}, claimed={},
+                 salt=salt if isinstance(salt, str) else repr(salt)[:512])
+
+
+def process_commit_batch(axons, responses, attack_class: str,
+                         budget: float, commitments: dict,
+                         commit_meta: dict, sequence: int, *,
+                         block, timestamp: str) -> int:
+    """Record one (class, budget) commit batch; return next sequence.
+
+    Keyed by axon hotkey + the *queried* pair, never by response
+    fields: a miner returning ``budget="x"`` or a lying attack_class
+    cannot crash keying or overwrite another pair's commitment
+    (fix round 3). Sequence is audit metadata only — identical
+    claims are decided by the validator_core nonce tie-break, not
+    by this axon-list order."""
+    for ax, resp in zip(axons, responses or []):
+        commitment = getattr(resp, "commitment", "")
+        if not isinstance(commitment, str) or not commitment:
+            continue
+        key = commitment_key(ax.hotkey, attack_class, budget)
+        commitments[key] = commitment[:128]
+        commit_meta[key] = {"sequence": sequence, "block": block,
+                            "timestamp": timestamp}
+        sequence += 1
+    return sequence
+
+
+def process_reveal_batch(axons, responses, attack_class: str,
+                         budget: float, commitments: dict,
+                         commit_meta: dict, claims: list,
+                         claim_commitments: list, claim_order: list, *,
+                         mechanism: str, round_id: str, block,
+                         timestamp: str) -> None:
+    """Collect one (class, budget) reveal batch in place.
+
+    Every non-empty reveal becomes a claim in the round: parseable
+    claims adjudicate on their merits (malformed fields zero with a
+    recorded reason in validator_core), unparseable or
+    impersonating reveals become placeholder ``invalid_claim``
+    rows. Nothing here raises on miner-controlled payloads."""
+    for ax, resp in zip(axons, responses or []):
+        claim_json = getattr(resp, "claim_json", "")
+        if not claim_json:
+            continue
+        salt = getattr(resp, "salt", "")
+        claim = None
+        if isinstance(claim_json, str):
+            try:
+                core = json.loads(claim_json)
+                if isinstance(core, dict):
+                    claim = Claim(
+                        salt=salt if isinstance(salt, str)
+                        else repr(salt)[:512], **core)
+            except (ValueError, TypeError, KeyError):
+                claim = None
+        # A reveal must belong to the axon hotkey that committed it;
+        # impersonation earns a recorded invalid_claim zero.
+        if claim is None or claim.miner_id != ax.hotkey:
+            claim = _placeholder_claim(ax.hotkey, mechanism,
+                                       attack_class, budget,
+                                       round_id, salt)
+        key = commitment_key(ax.hotkey, claim.attack_class,
+                             claim.budget)
+        claims.append(claim)
+        claim_commitments.append(commitments.get(key, ""))
+        claim_order.append(commit_meta.get(key, {
+            "sequence": 10 ** 9 + len(claims),
+            "block": block, "timestamp": timestamp}))
 
 
 def mock_round(mechanism: str) -> None:
@@ -55,12 +150,8 @@ def live(args) -> None:
     import bittensor as bt
     from gauntlet.netfix import maybe_apply_from_env
     maybe_apply_from_env()
-    from gauntlet.adjudication import ClaimLedger
-    from gauntlet.claims import Claim
     from gauntlet.mechanisms import MechanismPackage
     from gauntlet.scoring import ScoreBoard
-    from gauntlet.validator_core import (commitment_key,
-                                         score_validator_round)
 
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
     subtensor = bt.Subtensor(network=args.network)
@@ -93,7 +184,18 @@ def live(args) -> None:
     _nw.get_external_ip = _primary_ip
     dendrite = bt.Dendrite(wallet=wallet)
     board = ScoreBoard()
-    ledger = ClaimLedger()  # replay detection across rounds
+    ledger_path = (args.ledger_path
+                   or os.path.join(args.log_dir, "claim-ledger.json"))
+    try:
+        ledger = ClaimLedger.load(ledger_path)
+    except (OSError, ValueError) as e:
+        raise SystemExit(
+            f"claim ledger at {ledger_path} is unreadable/corrupt "
+            f"({e}); refusing to start with reset fingerprint "
+            f"ownership — fix or move the file explicitly")
+    print(json.dumps({"ledger_path": ledger_path,
+                      "ledger_owners": len(ledger.owners)}),
+          flush=True)
     pkg = MechanismPackage.from_dict(MECHANISMS[args.mechanism].to_dict())
 
     while True:
@@ -131,14 +233,14 @@ def live(args) -> None:
                 package_json=json.dumps(pkg.to_dict())), deserialize=False)
             # Commitments are recorded with a receipt sequence
             # (counter + block + timestamp) as each commit response is
-            # processed. Scoring sorts by that sequence, so identical
-            # claims pay the earliest recorded commitment rather than
-            # the first reveal in collection order. Honest boundary:
-            # dendrite.query returns a batch, so within one
-            # (class, budget) query the sequence follows response
-            # processing order (axon list order), not network arrival;
-            # commitments are not published on-chain and no commit
-            # window is chain-enforced today.
+            # processed — audit metadata in the round log. It does
+            # NOT decide identical claims: within one batch the
+            # sequence is axon-list (UID) order, so identical
+            # fingerprints are ordered by the nonce tie-break in
+            # validator_core. Commitments are not published on-chain
+            # and no commit window is chain-enforced today; ordering
+            # is single-validator (shared nonce needed for
+            # multi-validator agreement, not implemented).
             commitments = {}
             commit_meta = {}
             sequence = 0
@@ -147,48 +249,26 @@ def live(args) -> None:
                     commits = dendrite.query(axons, AttackCommit(
                         round_id=round_id, attack_class=attack_class,
                         budget=budget, nonce=nonce), deserialize=False)
-                    for ax, resp in zip(axons, commits or []):
-                        if getattr(resp, "commitment", ""):
-                            key = commitment_key(
-                                ax.hotkey, resp.attack_class, resp.budget)
-                            commitments[key] = resp.commitment
-                            commit_meta[key] = {
-                                "sequence": sequence,
-                                "block": subtensor.block,
-                                "timestamp": time.strftime(
-                                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            }
-                            sequence += 1
+                    sequence = process_commit_batch(
+                        axons, commits, attack_class, budget,
+                        commitments, commit_meta, sequence,
+                        block=subtensor.block,
+                        timestamp=time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             claims, claim_commitments, claim_order = [], [], []
             for attack_class in ATTACK_CLASSES:
                 for budget in budgets:
                     reveals = dendrite.query(axons, AttackReveal(
                         round_id=round_id, attack_class=attack_class,
                         budget=budget), deserialize=False)
-                    for ax, resp in zip(axons, reveals or []):
-                        if not getattr(resp, "claim_json", ""):
-                            continue
-                        try:
-                            core = json.loads(resp.claim_json)
-                            claim = Claim(salt=resp.salt, **core)
-                        except (ValueError, TypeError, KeyError):
-                            continue  # malformed reveal: zero, no crash
-                        # A reveal must belong to the axon hotkey that
-                        # committed it; impersonation earns nothing.
-                        if claim.miner_id != ax.hotkey:
-                            continue
-                        key = commitment_key(ax.hotkey,
-                                             claim.attack_class,
-                                             claim.budget)
-                        claims.append(claim)
-                        claim_commitments.append(commitments.get(key, ""))
-                        # Reveals without a recorded commitment sort
-                        # last; they fail commitment check anyway.
-                        claim_order.append(commit_meta.get(key, {
-                            "sequence": 10 ** 9 + len(claims),
-                            "block": subtensor.block,
-                            "timestamp": time.strftime(
-                                "%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+                    process_reveal_batch(
+                        axons, reveals, attack_class, budget,
+                        commitments, commit_meta, claims,
+                        claim_commitments, claim_order,
+                        mechanism=pkg.name, round_id=round_id,
+                        block=subtensor.block,
+                        timestamp=time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             if claims:
                 miner_ids = sorted({c.miner_id for c in claims})
                 burn_uid = args.burn_hotkey or ""
@@ -198,6 +278,7 @@ def live(args) -> None:
                         miner_ids=miner_ids, burn_uid=burn_uid,
                         ledger=ledger, commit_order=claim_order,
                         validator_hotkey=wallet.hotkey.ss58_address,
+                        round_nonce=nonce,
                         block=subtensor.block,
                         timestamp=time.strftime(
                             "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -211,12 +292,22 @@ def live(args) -> None:
                     time.sleep(60)
                     continue
                 ledger.absorb(result.adjudications, only_paid=True)
+                try:
+                    ledger.save(ledger_path)
+                except OSError as e:
+                    # Ownership durability failed: say so loudly, keep
+                    # scoring (in-memory ledger still correct this run).
+                    print(json.dumps({
+                        "round": round_id,
+                        "ledger_save_error": repr(e),
+                        "ledger_path": ledger_path}), flush=True)
                 weights = result.weights
                 if args.log_dir:
                     os.makedirs(args.log_dir, exist_ok=True)
                     with open(os.path.join(
                             args.log_dir, f"{round_id}.json"), "w") as f:
-                        json.dump(result.log, f, indent=2)
+                        json.dump(result.log, f, indent=2,
+                                  allow_nan=False)
                 print(json.dumps({
                     "round": round_id, "claims": len(claims),
                     "verified": sum(1 for a in result.adjudications
@@ -249,9 +340,13 @@ def live(args) -> None:
                             "round": round_id, "set_weights_error": str(e),
                         }), flush=True)
             else:
+                # No revealed claims: set NO weights (previous weights
+                # stand). Burn vector only after a scored round where
+                # no claim beat the baseline — documented in README.
                 print(json.dumps({
                     "round": round_id, "claims": 0,
                     "commitments": len(commitments),
+                    "weights_set": False,
                 }), flush=True)
         time.sleep(60)
 
@@ -277,6 +372,11 @@ def main() -> None:
                          "sandbox only; breaks external miners)")
     ap.add_argument("--log-dir", default="results/round-logs",
                     help="write recomputable round logs here")
+    ap.add_argument("--ledger-path",
+                    default=os.environ.get("GAUNTLET_LEDGER_PATH", ""),
+                    help="persistent replay-ledger file (atomic save "
+                         "after every scored round, loaded at "
+                         "startup); default <log-dir>/claim-ledger.json")
     args = ap.parse_args()
     if args.mock or args.netuid is None:
         mock_round(args.mechanism)

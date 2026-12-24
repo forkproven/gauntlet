@@ -14,8 +14,10 @@ B. One knob turned to maximum paid on sybil/collusion/freerider in
 C. Honest miner repeating its strategy got replay-zero + burn in
    rounds 2-3, and verify_round called that log MISMATCH. Ledger is
    owner-aware and embedded in the log.
-D. "Earliest commitment wins" was list/UID order. Scoring now sorts
-   by recorded commit sequence.
+D. "Earliest commitment wins" was list/UID order. Fix round 3
+   superseded the commit-sequence tie-break with a round-nonce
+   hash tie-break (sequence inside one batch is still UID order);
+   see test_validator_fix3.py. The D test below pins the new rule.
 E. Tampering verified_damage_pct / verified_cost / outcome /
    adjudication_reason / fingerprint in a round log still verified
    OK. Verification now compares every derived field.
@@ -200,37 +202,38 @@ def test_c_zero_margin_claim_does_not_claim_ownership():
     assert ledger.owners == {}
 
 
-# --- D: commit sequence decides identical-claim tie -------------------
+# --- D: nonce tie-break decides identical-claim tie ------------------
+# (Fix round 3 superseded commit-sequence: sequence inside one
+# dendrite batch is axon/UID order, so lowest UID always won.)
 
-def test_d_identical_claims_paid_to_earliest_commit_sequence():
-    # List order puts uid9 first; commit sequence says uid1 committed
-    # first. Winner must follow commit sequence, not list/UID order.
+def test_d_identical_claims_paid_to_nonce_tie_break_winner():
+    from gauntlet.validator_core import tie_break_key
     claims = [
         make_claim("r1", "uid9", NAIVE, "sybil", 50.0, salt="nine",
                    strategy_params=COMBO_SYBIL),
         make_claim("r1", "uid1", NAIVE, "sybil", 50.0, salt="one",
                    strategy_params=COMBO_SYBIL),
     ]
-    order = [{"sequence": 7, "block": 100, "timestamp": "t7"},
-             {"sequence": 3, "block": 99, "timestamp": "t3"}]
-    result = _score(NAIVE, claims, ["uid1", "uid9"], commit_order=order)
-    by_miner = {c.miner_id: (adj.reason, final) for c, adj, final in
-                zip(result.claims, result.adjudications,
-                    result.per_claim_final)}
-    assert by_miner["uid1"] == ("valid", 1.0)
-    assert by_miner["uid9"] == ("duplicate_copy", 0.0)
-    assert result.weights["uid1"] == 1.0
-    assert result.weights["uid9"] == 0.0
-    # Log rows are in commit-sequence order and recompute exactly.
-    assert [r["commit_sequence"] for r in result.log["claims"]] == [3, 7]
-    assert verify_round_log(copy.deepcopy(result.log))["ok"] is True
-    # Reversed sequences reverse the winner.
-    order2 = [{"sequence": 1, "block": 98, "timestamp": "t1"},
-              {"sequence": 9, "block": 101, "timestamp": "t9"}]
-    result2 = _score(NAIVE, claims, ["uid1", "uid9"],
-                     commit_order=order2)
-    assert result2.weights["uid9"] == 1.0
-    assert result2.weights["uid1"] == 0.0
+    # Default nonce falls back to round_id "r1" (documented local
+    # behaviour); winner = smaller H(nonce|hotkey), either order.
+    winner = min(("uid1", "uid9"),
+                 key=lambda h: tie_break_key("r1", h))
+    loser = "uid1" if winner == "uid9" else "uid9"
+    for order in ([{"sequence": 7, "block": 100, "timestamp": "t7"},
+                   {"sequence": 3, "block": 99, "timestamp": "t3"}],
+                  [{"sequence": 1, "block": 98, "timestamp": "t1"},
+                   {"sequence": 9, "block": 101, "timestamp": "t9"}]):
+        result = _score(NAIVE, claims, ["uid1", "uid9"],
+                        commit_order=order)
+        by_miner = {c.miner_id: (adj.reason, final)
+                    for c, adj, final in zip(
+                        result.claims, result.adjudications,
+                        result.per_claim_final)}
+        assert by_miner[winner] == ("valid", 1.0)
+        assert by_miner[loser] == ("duplicate_copy", 0.0)
+        assert result.weights[winner] == 1.0
+        assert result.weights[loser] == 0.0
+        assert verify_round_log(copy.deepcopy(result.log))["ok"] is True
 
 
 # --- E: tamper every derived row field is rejected --------------------

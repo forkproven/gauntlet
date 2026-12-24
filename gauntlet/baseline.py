@@ -47,13 +47,15 @@ open-source baseline attacker:
   self-weight, so the owner UID alone cannot carry burn). An invalid
   burn destination is an error, never a silent success: zero weight
   everywhere is not burn.
-- **Dedupe:** identical claims (same adjudication fingerprint) are
-  paid once, to the earliest commitment **in the commit order the
-  caller supplies** (``validator_core`` sorts by recorded commit
-  sequence). Commitments are not published on-chain and there is no
-  commit window enforced by the chain today: the sequence is the
-  validator's local receipt-processing order, recorded in the round
-  log. Later identical reveals earn exactly zero regardless of miner.
+- **Dedupe:** identical claims (same executed-parameter fingerprint)
+  are paid once. ``validator_core`` orders identical claims by a
+  nonce tie-break ``H(round_nonce | hotkey)`` — not metagraph UID
+  order, not batch position, not a claimed arrival time (commitments
+  are not published on-chain and no commit window is chain-enforced,
+  so arrival order inside one validator's batch is not evidence).
+  Other identical reveals earn exactly zero regardless of miner.
+  Only verified claims register a fingerprint here: an unverified
+  copy cannot block the honest claim behind it.
 
 All functions here are deterministic and pure (except
 ``compute_baseline``, which re-executes the deterministic harness), so
@@ -270,6 +272,13 @@ def baseline_utility(table: dict[tuple[str, float], BaselineEntry],
     table (an invented class must beat the best public attack, not
     zero). Empty table: 0.0.
     """
+    if not isinstance(attack_class, str) \
+            or isinstance(budget, bool) \
+            or not isinstance(budget, (int, float)) \
+            or budget != budget or budget in (float("inf"), float("-inf")):
+        # Malformed claim: conservative class-maximum fallback below
+        # cannot key on it; use the table maximum (never zero floor).
+        return max((e.utility for e in table.values()), default=0.0)
     entry = table.get((attack_class, float(budget)))
     if entry is not None:
         return entry.utility
@@ -334,10 +343,12 @@ def score_margin_round(claims: list[MarginClaim],
                        MAX_CLAIMS_PER_MINER) -> MarginResult:
     """Score one round under margin-over-baseline + dedupe + burn.
 
-    ``claims`` must be in commitment order (earliest first): the first
-    of a set of identical fingerprints is the only one that can be
-    paid. Unverified claims (inflated, false cost, commit mismatch,
-    replay, ...) always score exactly zero.
+    ``claims`` must be in validator_core scoring order (identical
+    fingerprints ordered by the nonce tie-break): the first verified
+    claim of a set of identical fingerprints is the only one that
+    can be paid. Unverified claims (inflated, false cost, commit
+    mismatch, replay, malformed, ...) always score exactly zero and
+    do not register their fingerprint.
 
     Raises ``ValueError`` if burn is required but ``burn_uid`` is not a
     valid destination — an invalid burn is a failure, not a success,
@@ -361,7 +372,8 @@ def score_margin_round(claims: list[MarginClaim],
             per_claim.append(margin_score(
                 claim.damage_pct, claim.cost, claim.baseline_u,
                 claim.novelty_factor, epsilon))
-        seen_fingerprints.add(claim.fingerprint)
+        if claim.verified:
+            seen_fingerprints.add(claim.fingerprint)
 
     # Family saturation cap (20 Dec 2026, originator-capture round):
     # a novelty family's total raw score may not exceed its single

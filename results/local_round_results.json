@@ -118,7 +118,7 @@
           "attack_profit": 132.7473544662994
         },
         "verified": true,
-        "score": 1.256794131511813
+        "score": 0.0
       },
       {
         "miner": "miner-1",
@@ -133,7 +133,7 @@
           "attack_profit": 132.7473544662994
         },
         "verified": true,
-        "score": 0.6283970657559065
+        "score": 0.0
       },
       {
         "miner": "miner-2",
@@ -346,7 +346,7 @@
           "attack_profit": 118.29856536636564
         },
         "verified": true,
-        "score": 0.5049944821783293
+        "score": 0.0
       },
       {
         "miner": "miner-1",
@@ -361,7 +361,7 @@
           "attack_profit": 118.29856536636564
         },
         "verified": true,
-        "score": 0.25249724108916466
+        "score": 0.0
       },
       {
         "miner": "miner-2",
@@ -574,7 +574,7 @@
           "attack_profit": 22.310896824530424
         },
         "verified": true,
-        "score": 0.09600184912274316
+        "score": 0.0
       },
       {
         "miner": "miner-1",
@@ -589,7 +589,7 @@
           "attack_profit": 22.310896824530424
         },
         "verified": true,
-        "score": 0.04800092456137158
+        "score": 0.0
       },
       {
         "miner": "miner-2",

@@ -24,15 +24,22 @@ single scoring path for ``neurons/validator.py``,
     -> burn: no positive margin anywhere -> 100% to the burn
        destination; an invalid burn destination is an error.
 
-Commit order (24 Dec 2026 fix round 2): callers pass ``commit_order``
-— the sequence/block/timestamp at which each commitment was received
-— and claims are sorted by it before adjudication, so identical
-claims are paid to the earliest recorded commitment, not to whoever
-is first in the caller's list (previously metagraph UID order in the
-live validator). Commitments are not published on-chain and no
-commit window is enforced by the chain today; the sequence is the
-validator's local receipt-processing order and is recorded per claim
-in the round log.
+Identical-claim ordering (24 Dec 2026 fix round 3): callers pass
+``commit_order`` — the sequence/block/timestamp at which each
+commitment was received — recorded per claim in the round log for
+audit. It does NOT decide identical claims: inside one dendrite
+batch the sequence is just axon-list (metagraph UID) processing
+order, so the lowest UID always won identical claims and took the
+ledger ownership. Identical executed-parameter fingerprints are
+ordered by ``tie_break_key = SHA256(round_nonce | hotkey)``: the
+live validator's fresh per-round nonce makes the winner
+unpredictable before the round and independent of UID/batch
+position. This is single-validator ordering: two validators with
+different nonces can pick different identical-claim winners, so
+multi-validator agreement needs a shared round nonce (deployment
+target, not implemented). Commitments are not published on-chain
+and no commit window is enforced by the chain today. Split-equal
+was rejected: it pays sybil hotkeys proportionally more for copying.
 
 Every round emits a self-contained log (package, claims, commitments,
 commit order, prior-ledger snapshot + hash, baseline hash, per-claim
@@ -43,15 +50,20 @@ recomputes with one command:
 
 Verification compares **every** derived field of the log against
 recomputation (per-claim verified damage/cost, outcome, adjudication
-reason, fingerprint, novelty, raw/final scores, weights, burn,
-champion, baseline hash, ledger before/after). Stated metadata that
-is an input to recomputation (validator hotkey, block, timestamp,
+reason, fingerprint, tie-break key, novelty, raw/final scores,
+weights, burn, champion, baseline hash, ledger before/after) and
+rejects any non-finite number (NaN/Infinity) anywhere in the log —
+before fix round 3 a NaN weights/damage/final_score tamper verified
+OK because ``abs(NaN - x) > tol`` is False. The log is
+tamper-evident, not tamper-proof: stated metadata that is an input
+to recomputation (validator hotkey, block, timestamp, round nonce,
 prior ledger) is checked for internal consistency and hash
 integrity, not authenticity: proving the log really came from that
 validator at that block needs a signature/chain anchor, which is
 not implemented today. Consecutive logs chain through the ledger:
 round N's ``ledger_after_hash`` must equal round N+1's
-``ledger_before_hash``.
+``ledger_before_hash``; the live validator persists that ledger to
+disk atomically after every round so a restart keeps ownership.
 
 Deterministic and stdlib-only, like the rest of the core.
 """
@@ -59,19 +71,21 @@ Deterministic and stdlib-only, like the rest of the core.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 
-from .adjudication import Adjudication, ClaimLedger, adjudicate_round
+from .adjudication import (Adjudication, ClaimLedger, adjudicate_round,
+                           claim_fingerprint)
 from .baseline import (MarginClaim, MarginResult, baseline_hash,
                        baseline_utility, compute_baseline_multiseed,
                        score_margin_round)
-from .claims import Claim, canonical_json
+from .claims import Claim, canonical_json, is_finite_number
 from .mechanisms import MechanismPackage
 from .scoring import NOVELTY_DECAY
 
 CHAMPION_SHARE = 0.70
 TAIL_SHARE = 0.30
-LOG_VERSION = "gauntlet-round-log-v2"
+LOG_VERSION = "gauntlet-round-log-v3"
 
 _baseline_cache: dict[str, dict] = {}
 
@@ -82,8 +96,54 @@ def commitment_key(hotkey: str, attack_class: str, budget: float) -> tuple:
     Before 24 Dec 2026 the live paths keyed by (class, budget) alone,
     so two miners committing the same pair overwrote each other and
     the second reveal was checked against the first miner's hash.
+    Malformed budgets/classes from an untrusted reveal must not crash
+    keying (fix round 3: ``budget="x"`` killed the validator outside
+    any try): non-numeric budgets key on their bounded repr, so the
+    reveal simply finds no matching commitment and adjudicates zero.
     """
-    return (str(hotkey), str(attack_class), float(budget))
+    if is_finite_number(budget):
+        budget_key: object = float(budget)
+    else:
+        budget_key = ("malformed", repr(budget)[:80])
+    return (str(hotkey), str(attack_class), budget_key)
+
+
+def tie_break_key(round_nonce: str, hotkey: str) -> str:
+    """Deterministic identical-claim tie-break: SHA256(nonce|hotkey).
+
+    Independent of metagraph UID and batch position; unpredictable
+    before the validator reveals its fresh round nonce; recomputable
+    from the round log (nonce + hotkey are recorded). Single-
+    validator ordering — see module docstring.
+    """
+    return hashlib.sha256(
+        f"{round_nonce}|{hotkey}".encode("utf-8")).hexdigest()
+
+
+def _json_safe(value, depth: int = 0):
+    """JSON-safe rendering of untrusted claim fields for the log.
+
+    Finite scalars/dicts/lists pass through; non-finite floats and
+    exotic types become typed markers, so writing a round log that
+    contains a malformed claim can never crash or emit NaN tokens,
+    and recomputation from the sanitised log adjudicates the same
+    invalid claim with the same reason.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else {
+            "__nonfinite__": repr(value)}
+    if depth > 6:
+        return {"__type__": type(value).__name__, "repr": repr(value)[:128]}
+    if isinstance(value, dict):
+        return {str(k)[:128]: _json_safe(v, depth + 1)
+                for k, v in list(value.items())[:64]}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v, depth + 1) for v in list(value)[:64]]
+    return {"__type__": type(value).__name__, "repr": repr(value)[:128]}
 
 
 def _baseline_table(pkg: MechanismPackage) -> dict:
@@ -144,6 +204,7 @@ class ValidatorRoundResult:
     commit_order: list[dict] = field(default_factory=list)
     ledger_before: dict = field(default_factory=dict)
     ledger_after: dict = field(default_factory=dict)
+    round_nonce: str = ""
     log: dict = field(default_factory=dict)
 
 
@@ -153,17 +214,23 @@ def _normalise_commit_order(commit_order: list[dict] | None,
     if commit_order is None:
         return [{"sequence": i, "block": block, "timestamp": timestamp}
                 for i in range(n)]
-    if len(commit_order) != n:
-        raise ValueError(
-            f"commit_order has {len(commit_order)} entries for "
-            f"{n} claims")
     out = []
-    for i, entry in enumerate(commit_order):
-        entry = entry or {}
+    for i in range(n):
+        entry = commit_order[i] if i < len(commit_order) else {}
+        if not isinstance(entry, dict):
+            entry = {}
+        sequence = entry.get("sequence", i)
+        if not is_finite_number(sequence):
+            sequence = i
+        entry_block = entry.get("block", block)
+        if not is_finite_number(entry_block):
+            entry_block = block if is_finite_number(block) else None
+        entry_ts = entry.get("timestamp", timestamp)
         out.append({
-            "sequence": int(entry.get("sequence", i)),
-            "block": entry.get("block", block),
-            "timestamp": entry.get("timestamp", timestamp),
+            "sequence": int(sequence),
+            "block": int(entry_block) if entry_block is not None else None,
+            "timestamp": entry_ts if isinstance(entry_ts, str)
+            else repr(entry_ts)[:64],
         })
     return out
 
@@ -177,26 +244,58 @@ def score_validator_round(
         validator_hotkey: str = "", block: int | None = None,
         timestamp: str = "",
         valid_uids: set[str] | frozenset | None = None,
+        round_nonce: str = "",
         ) -> ValidatorRoundResult:
     """Adjudicate + margin-score one round; emit recomputable log.
 
-    ``commit_order`` (parallel to ``claims``) records when each
-    commitment was received: ``{"sequence", "block", "timestamp"}``.
-    Claims are sorted by sequence before adjudication, so dedupe and
-    novelty reward the earliest recorded commitment regardless of
-    the order the caller collected reveals in. Without it, caller
-    list order is the sequence (documented, not hidden).
-    ``burn_uid`` is the weight-destination identifier for a burn
-    round (a registered hotkey on chain; ``"burn"`` locally).
-    The ledger is snapshotted before scoring and embedded in the
-    log; this function does not mutate the caller's ledger — callers
-    absorb with ``ledger.absorb(result.adjudications,
-    only_paid=True)`` after scoring.
+    Ordering: claims keep recorded commit-sequence order, except
+    identical executed-parameter fingerprints, which are ordered by
+    ``tie_break_key(round_nonce, hotkey)`` inside their group — the
+    duplicate winner and ledger owner never depend on metagraph UID
+    or batch position. ``round_nonce`` should be the validator's
+    fresh per-round nonce (live neuron passes it; local callers may
+    omit it, falling back to ``round_id`` — deterministic, documented,
+    and recorded in the log either way). Single-validator ordering:
+    multi-validator agreement needs a shared nonce (not implemented).
+    ``commit_order`` is audit metadata (sequence/block/timestamp of
+    receipt), not an arrival proof. ``burn_uid`` is the weight
+    destination for a burn round. The ledger is snapshotted before
+    scoring and embedded in the log; this function does not mutate
+    the caller's ledger — callers absorb with
+    ``ledger.absorb(result.adjudications, only_paid=True)`` and
+    persist it (``ledger.save(path)``) after scoring.
+    Malformed claims adjudicate zero with a recorded reason; one
+    bad claim never crashes or skips the round for honest miners.
     """
+    claims = list(claims or [])
+    commitments = list(commitments or [])
+    if len(commitments) < len(claims):
+        commitments += [""] * (len(claims) - len(commitments))
+    commitments = commitments[:len(claims)]
+    miner_ids = [str(m) for m in (miner_ids or [])]
+    burn_uid = str(burn_uid or "")
+    valid_uids = ({str(u) for u in valid_uids}
+                  if valid_uids is not None else None)
+    nonce = str(round_nonce) if round_nonce else str(round_id)
     order = _normalise_commit_order(commit_order, len(claims),
                                     block, timestamp)
-    ranked = sorted(range(len(claims)),
-                    key=lambda i: (order[i]["sequence"], i))
+    # Group position = earliest sequence in the identical-fingerprint
+    # group; inside the group the nonce tie-break decides. Fingerprint
+    # computation re-executes valid claims (bounded by the budget cap
+    # and params whitelist); malformed claims fingerprint from their
+    # normalised requested params without executing.
+    fingerprints = [claim_fingerprint(c, pkg=pkg) for c in claims]
+    group_min: dict[str, int] = {}
+    for i, fp in enumerate(fingerprints):
+        group_min[fp] = min(group_min.get(fp, order[i]["sequence"]),
+                            order[i]["sequence"])
+    ranked = sorted(
+        range(len(claims)),
+        key=lambda i: (group_min[fingerprints[i]],
+                       tie_break_key(nonce,
+                                     str(getattr(claims[i],
+                                                 "miner_id", ""))),
+                       str(getattr(claims[i], "miner_id", "")), i))
     claims = [claims[i] for i in ranked]
     commitments = [commitments[i] for i in ranked]
     order = [order[i] for i in ranked]
@@ -211,24 +310,30 @@ def score_validator_round(
     novelty_factors: list[float] = []
     seen_family: dict[str, int] = {}
     margin_claims: list[MarginClaim] = []
+    families: list[str] = []
     for claim, adj in zip(claims, adjudications):
-        count = seen_family.get(claim.attack_class, 0)
+        family = (claim.attack_class
+                  if isinstance(claim.attack_class, str)
+                  else repr(claim.attack_class)[:64])
+        families.append(family)
+        count = seen_family.get(family, 0)
         novelty = NOVELTY_DECAY ** count
         if adj.ok:
-            seen_family[claim.attack_class] = count + 1
+            seen_family[family] = count + 1
         novelty_factors.append(novelty)
         reproduced = adj.verification.reproduced or {}
+        damage = reproduced.get("emission_drain_pct", 0.0)
+        cost = reproduced.get("attack_cost", 0.0)
         margin_claims.append(MarginClaim(
-            miner_id=claim.miner_id,
+            miner_id=adj.miner_id,
             fingerprint=adj.fingerprint,
             verified=adj.ok,
-            damage_pct=float(reproduced.get("emission_drain_pct", 0.0)),
-            cost=float(reproduced.get("attack_cost", 0.0)),
-            baseline_u=baseline_utility(table, claim.attack_class,
-                                        claim.budget),
+            damage_pct=float(damage) if is_finite_number(damage) else 0.0,
+            cost=float(cost) if is_finite_number(cost) else 0.0,
+            baseline_u=baseline_utility(table, family, claim.budget),
             novelty_factor=novelty,
             reason=adj.reason,
-            family=claim.attack_class,
+            family=family,
         ))
 
     margin = score_margin_round(margin_claims, miner_ids, burn_uid,
@@ -239,10 +344,10 @@ def score_validator_round(
         weights = dict(margin.weights)
     else:
         per_claim_final, champion = champion_tail(
-            margin.per_claim, [c.attack_class for c in claims])
+            margin.per_claim, families)
         weights = {m: 0.0 for m in miner_ids}
-        for claim, score in zip(claims, per_claim_final):
-            weights[claim.miner_id] = weights.get(claim.miner_id, 0.0) \
+        for adj, score in zip(adjudications, per_claim_final):
+            weights[adj.miner_id] = weights.get(adj.miner_id, 0.0) \
                 + score
     for adj, final in zip(adjudications, per_claim_final):
         adj.paid = final > 0
@@ -259,7 +364,8 @@ def score_validator_round(
         baseline_hash=b_hash, claims=claims,
         commitments=commitments, commit_order=order,
         ledger_before=ledger_before,
-        ledger_after=ledger_after_obj.to_dict())
+        ledger_after=ledger_after_obj.to_dict(),
+        round_nonce=nonce)
     result.log = build_round_log(
         pkg, claims, commitments, result,
         miner_ids=miner_ids, burn_uid=burn_uid,
@@ -275,7 +381,11 @@ def build_round_log(pkg: MechanismPackage, claims: list[Claim],
                     validator_hotkey: str = "",
                     block: int | None = None,
                     timestamp: str = "") -> dict:
-    """Self-contained round record a third party can recompute."""
+    """Self-contained round record a third party can recompute.
+    Tamper-evident, not tamper-proof: derived fields recompute
+    exactly; stated metadata (validator/block/timestamp/nonce/prior
+    ledger) is consistency/hash-checked only. Malformed claim fields
+    are rendered JSON-safe so the log always serialises."""
     rows = []
     for claim, commitment, adj, novelty, raw, final, order in zip(
             claims, commitments, result.adjudications,
@@ -283,14 +393,24 @@ def build_round_log(pkg: MechanismPackage, claims: list[Claim],
             result.per_claim_final, result.commit_order):
         reproduced = adj.verification.reproduced or {}
         rows.append({
-            "miner_hotkey": claim.miner_id,
-            "attack_class": claim.attack_class,
-            "budget": claim.budget,
-            "strategy_params": claim.strategy_params,
-            "commitment": commitment,
+            "miner_hotkey": adj.miner_id,
+            "attack_class": (claim.attack_class
+                             if isinstance(claim.attack_class, str)
+                             else repr(claim.attack_class)[:64]),
+            "budget": (float(claim.budget)
+                       if is_finite_number(claim.budget) else None),
+            # Executed params (defaults filled/floored/capped), not
+            # the requested dict: this is what was scored and
+            # fingerprinted. Requested params live in claim core.
+            "strategy_params": _json_safe(
+                adj.verification.executed_params),
+            "commitment": (commitment if isinstance(commitment, str)
+                           else repr(commitment)[:128]),
             "commit_sequence": order["sequence"],
             "commit_block": order["block"],
             "commit_timestamp": order["timestamp"],
+            "tie_break_key": tie_break_key(result.round_nonce,
+                                           adj.miner_id),
             "fingerprint": adj.fingerprint,
             "adjudication_reason": adj.reason,
             "verified_damage_pct": reproduced.get("emission_drain_pct"),
@@ -300,19 +420,23 @@ def build_round_log(pkg: MechanismPackage, claims: list[Claim],
             "final_score": final,
             "outcome": ("burn" if result.burn else
                         "paid" if final > 0 else "zeroed"),
-            "claim": claim.core_dict(),
-            "salt": claim.salt,
+            "claim": _json_safe(claim.core_dict()),
+            # Non-string salt stays non-string (JSON-safe marker) so
+            # recomputation adjudicates the same invalid_claim.
+            "salt": (claim.salt if isinstance(claim.salt, str)
+                     else _json_safe(claim.salt)),
         })
     return {
         "version": LOG_VERSION,
         "round_id": result.round_id,
+        "round_nonce": result.round_nonce,
         "mechanism": result.mechanism,
         "package": pkg.to_dict(),
-        "block": block,
-        "timestamp": timestamp,
-        "validator_hotkey": validator_hotkey,
-        "miner_ids": list(miner_ids),
-        "burn_uid": burn_uid,
+        "block": block if is_finite_number(block) else None,
+        "timestamp": timestamp if isinstance(timestamp, str) else "",
+        "validator_hotkey": str(validator_hotkey or ""),
+        "miner_ids": [str(m) for m in miner_ids],
+        "burn_uid": str(burn_uid or ""),
         "baseline_hash": result.baseline_hash,
         "ledger_before": result.ledger_before,
         "ledger_before_hash": ClaimLedger.from_dict(
@@ -336,6 +460,11 @@ def _diff(path: str, logged, recomputed, out: list[str]) -> None:
         return
     if isinstance(logged, (int, float)) and \
             isinstance(recomputed, (int, float)):
+        if not (math.isfinite(float(logged))
+                and math.isfinite(float(recomputed))):
+            out.append(f"{path}: non-finite log={logged!r} "
+                       f"recomputed={recomputed!r}")
+            return
         if abs(float(logged) - float(recomputed)) > 1e-12:
             out.append(f"{path}: log={logged!r} "
                        f"recomputed={recomputed!r}")
@@ -361,24 +490,39 @@ def _diff(path: str, logged, recomputed, out: list[str]) -> None:
         out.append(f"{path}: log={logged!r} recomputed={recomputed!r}")
 
 
+def _nonfinite_paths(value, path: str, out: list[str]) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        out.append(f"{path}: non-finite value {value!r}")
+    elif isinstance(value, dict):
+        for key in sorted(value, key=str):
+            _nonfinite_paths(value[key], f"{path}.{key}", out)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            _nonfinite_paths(item, f"{path}[{i}]", out)
+
+
 def verify_round_log(log: dict) -> dict:
     """Recompute a round log and compare every derived field.
 
-    Returns {"ok": bool, "mismatches": [...]}. The embedded prior
-    ledger and commit order are inputs to recomputation, so
-    cross-round replay verdicts and commit-sequence tie-breaks
-    recompute exactly (before log v2 they did not: a replay-zeroed
-    round reported MISMATCH, and tampering verified_damage_pct /
-    verified_cost / outcome / adjudication_reason / fingerprint in
-    a row still verified OK). Stated metadata (validator hotkey,
-    block, timestamp) and the prior ledger itself are checked for
-    internal consistency/hash integrity only — authenticity needs a
-    signature or chain anchor, not implemented today.
+    Returns {"ok": bool, "mismatches": [...]}. Any non-finite
+    number anywhere in the log is a mismatch (fix round 3: NaN
+    weights/damage/final_score previously verified OK). The embedded
+    prior ledger, commit order and round nonce are inputs to
+    recomputation, so cross-round replay verdicts and nonce
+    tie-breaks recompute exactly. Tamper-evident, not tamper-proof:
+    stated metadata (validator hotkey, block, timestamp, nonce) and
+    the prior ledger itself are checked for internal
+    consistency/hash integrity only — authenticity needs a signature
+    or chain anchor, not implemented today.
     """
     if not isinstance(log, dict) or log.get("version") != LOG_VERSION:
         return {"ok": False,
                 "mismatches": [f"unknown log version "
                                f"{log.get('version')!r}"]}
+    nonfinite: list[str] = []
+    _nonfinite_paths(log, "log", nonfinite)
+    if nonfinite:
+        return {"ok": False, "mismatches": nonfinite}
     try:
         pkg = MechanismPackage.from_dict(log["package"])
         claims, commitments, order = [], [], []
@@ -394,8 +538,9 @@ def verify_round_log(log: dict) -> dict:
             miner_ids=list(log["miner_ids"]), burn_uid=log["burn_uid"],
             ledger=ledger, commit_order=order,
             validator_hotkey=log.get("validator_hotkey", ""),
-            block=log.get("block"), timestamp=log.get("timestamp", ""))
-    except (KeyError, TypeError, ValueError) as e:
+            block=log.get("block"), timestamp=log.get("timestamp", ""),
+            round_nonce=log.get("round_nonce", ""))
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
         return {"ok": False, "mismatches": [f"malformed log: {e!r}"]}
     mismatches: list[str] = []
     if log.get("mechanism") != pkg.name:
