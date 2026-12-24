@@ -41,18 +41,22 @@ Scoring semantics (corrected 16 Dec 2026 after dual consult):
   ``mechanism_mismatch``, ``metric_mismatch``,
   ``invalid_strategy_params``) also score zero, under their own
   reasons, and are never conflated with the four cheating classes
-  above. A malformed claim never crashes or skips the round.
+  above. Malformed-claim crash isolation is claimed for the
+  tested payload classes (fix round 6 regressions), with
+  per-axon/per-claim exception isolation as the backstop.
 
 The fingerprint deliberately excludes miner_id, round_id, salt, budget
 and every claimed number: it is taken from the parameter set the
 validator actually executed. A copy does not become original by
 changing who submits it, re-salting it, jittering claimed metrics by
 1e-9, emptying them, or resubmitting at a budget where the same
-executed plan is affordable. Boundary, stated plainly: a near-copy
-that genuinely executes different parameters (e.g. work_per_bot
-0.15 -> 0.1499) has a different fingerprint and is treated as
-near-duplicate parameter tuning under novelty decay / family cap —
-copy protection is exact-executed-parameter only, not a universal
+executed plan is affordable. Boundary, stated plainly (fix round 6): compute_units is
+excluded from the fingerprint (jittering it is the same attack),
+and a different hotkey is paid for the same mechanism+class only
+if its measured U beats the best previously paid U by >=1%
+(NEAR_COPY_MIN_IMPROVEMENT; record holder exempt). Jitter in
+another dimension that genuinely raises U by >=1% remains
+payable — a measured improvement, not a universal
 "copies earn zero" claim.
 
 Cross-mechanism boundary (adjudicated 16 Dec 2026): the fingerprint
@@ -75,7 +79,7 @@ import threading
 from dataclasses import dataclass, field
 
 from .claims import (METRIC_KEYS, Claim, Verification, canonical_json,
-                     execute_claim, is_finite_number,
+                     execute_claim, is_finite_number, safe_repr,
                      validate_claim_structure, verify_claim)
 from .mechanisms import MechanismPackage
 from .scoring import ScoredClaim, score_round
@@ -92,6 +96,30 @@ INVALID_STRATEGY_PARAMS = "invalid_strategy_params"
 INVALID_CLAIM = "invalid_claim"
 
 CHEATING_REASONS = (INFLATED_CLAIM, REPLAY, DUPLICATE_COPY, COST_INFLATION)
+NEAR_COPY_BELOW_RECORD = "near_copy_below_record"
+
+# Near-copy improvement threshold (fix round 6, consult Claude):
+# compute_units is excluded from the executed-parameter
+# fingerprint (raising it only adds cost; jittering it by 1e-6
+# from the originator's round-log params previously minted a
+# fresh fingerprint and paid weight 1.0 — 10 jitter copies in
+# initial position took 99.95%). A DIFFERENT hotkey is paid for
+# the same mechanism+attack_class only when its measured utility
+# U = verified_damage / max(verified_cost, 1) beats the best
+# previously PAID U in the ledger by at least this fraction.
+# The record holder resubmitting is exempt (standing strategy).
+# Jitter in another dimension that genuinely raises U by >=1%
+# is still paid: that is a measured improvement, stated plainly.
+NEAR_COPY_MIN_IMPROVEMENT = 0.01
+
+
+def record_key(pkg: MechanismPackage, attack_class: str) -> str:
+    """Ledger key for the best-paid-U record: mechanism package
+    identity (full normalised config, like the fingerprint) +
+    attack class."""
+    pkg_hash = hashlib.sha256(canonical_json(
+        _normalise_params(pkg.to_dict())).encode("utf-8")).hexdigest()
+    return f"{pkg_hash[:16]}:{attack_class}"
 
 
 def _normalise_params(params) -> dict:
@@ -102,7 +130,8 @@ def _normalise_params(params) -> dict:
     deterministically without raising.
     """
     if not isinstance(params, dict):
-        return {"__type__": type(params).__name__}
+        return {"__type__": type(params).__name__,
+                "repr": safe_repr(params, 128)}
     out = {}
     for key in sorted(params, key=str):
         value = params[key]
@@ -111,6 +140,11 @@ def _normalise_params(params) -> dict:
             # identically to the original non-finite value.
             out[str(key)] = {"__type__": "float",
                              "repr": str(value["__nonfinite__"])[:128]}
+        elif isinstance(value, float) and not math.isfinite(value):
+            # Identical to the round-log __nonfinite__ marker
+            # branch above, so recompute fingerprints match.
+            out[str(key)] = {"__type__": "float",
+                             "repr": repr(value)}
         elif is_finite_number(value):
             # Quantise to 9 decimal places and fold -0.0 to 0.0
             # (fix round 4): representations that execute
@@ -121,8 +155,11 @@ def _normalise_params(params) -> dict:
         elif isinstance(value, str):
             out[str(key)] = value[:128]
         else:
-            out[str(key)] = {"__type__": type(value).__name__,
-                             "repr": repr(value)[:128]}
+            # No repr: a nested value's repr does not survive
+            # round-log truncation identically (fix round 6);
+            # malformed claims never earn ownership, so type-only
+            # fingerprinting for them is safe.
+            out[str(key)] = {"__type__": type(value).__name__}
     return out
 
 
@@ -141,9 +178,10 @@ def claim_fingerprint(claim: Claim, pkg: MechanismPackage | None = None,
     execution, so it cannot evade either. When execution is
     impossible (malformed claim, no package given) the requested
     params are fingerprinted in normalised form — deterministic,
-    never raises. Near-copies executing genuinely different params
-    (work 0.15 -> 0.1499) fingerprint differently by design; see
-    module docstring for that disclosed boundary.
+    never raises (safe_claim_fingerprint wraps it on scoring
+    paths). compute_units is excluded from identity; near-copies
+    in other dimensions fingerprint differently but face the
+    best-paid-U record gate in validator_core (fix round 6).
     """
     params = executed_params
     if params is None and pkg is not None \
@@ -153,10 +191,19 @@ def claim_fingerprint(claim: Claim, pkg: MechanismPackage | None = None,
                                     claim.budget,
                                     claim.strategy_params)
             params = info.get("params")
-        except (ValueError, TypeError):
+        except Exception:  # noqa: BLE001 - hostile params
             params = None
     if params is None:
         params = getattr(claim, "strategy_params", None)
+    if isinstance(params, dict):
+        # compute_units is NOT part of attack identity (fix round
+        # 6): it is floored at the library default and raising it
+        # only adds cost, so jittering it (10 -> 10.000001) must
+        # not mint a fresh fingerprint for a copy. The measured-U
+        # record gate (NEAR_COPY_MIN_IMPROVEMENT) covers jitter in
+        # the remaining dimensions.
+        params = {k: v for k, v in params.items()
+                  if k != "compute_units"}
     core = {
         "mechanism": str(getattr(claim, "mechanism", "")),
         # Full package, not just the name (fix round 4): seed,
@@ -176,6 +223,31 @@ def claim_fingerprint(claim: Claim, pkg: MechanismPackage | None = None,
     return hashlib.sha256(canonical_json(core).encode("utf-8")).hexdigest()
 
 
+def safe_claim_fingerprint(claim: Claim,
+                           pkg: MechanismPackage | None = None,
+                           executed_params: dict | None = None) -> str:
+    """claim_fingerprint that cannot raise (fix round 6).
+
+    Fingerprint computation sits on the scoring path for every
+    reveal; one hostile claim must zero itself, not the round.
+    The fallback hashes bounded safe representations, so log
+    recomputation derives the identical fallback."""
+    try:
+        return claim_fingerprint(claim, pkg=pkg,
+                                 executed_params=executed_params)
+    except Exception:  # noqa: BLE001
+        core = {
+            "mechanism": safe_repr(getattr(claim, "mechanism", ""), 128),
+            "attack_class": safe_repr(
+                getattr(claim, "attack_class", ""), 64),
+            "strategy_params": safe_repr(
+                getattr(claim, "strategy_params", None), 512),
+            "fallback": True,
+        }
+        return hashlib.sha256(
+            canonical_json(core).encode("utf-8")).hexdigest()
+
+
 @dataclass
 class Adjudication:
     ok: bool                 # True only for a valid, score-eligible claim
@@ -185,6 +257,11 @@ class Adjudication:
     fingerprint: str
     miner_id: str = ""       # hotkey that submitted the claim
     paid: bool = False       # set by validator_core: final score > 0
+    # Measured utility U and its ledger record key, set by
+    # validator_core for valid claims (fix round 6 near-copy
+    # gate); absorb() records best paid U per mechanism+class.
+    utility_u: float | None = None
+    record_key: str = ""
 
     @property
     def is_cheating(self) -> bool:
@@ -206,6 +283,11 @@ class ClaimLedger:
     """
 
     owners: dict[str, str] = field(default_factory=dict)
+    # Best PAID utility U per record_key (mechanism+attack_class)
+    # with the hotkey that set it (fix round 6). A different
+    # hotkey must beat it by NEAR_COPY_MIN_IMPROVEMENT to be paid
+    # again for that mechanism+class; the holder is exempt.
+    best_paid: dict[str, dict] = field(default_factory=dict)
     # In-process guard so concurrent absorb/save from threads in
     # one validator cannot interleave (fix round 4). Cross-process
     # single-writer exclusion is the validator's ledger flock.
@@ -228,10 +310,32 @@ class ClaimLedger:
                         and (adj.paid or not only_paid):
                     self.owners.setdefault(adj.fingerprint,
                                            adj.miner_id)
+                    # Best-paid-U record: only a PAID claim sets it
+                    # (a zero-margin claim must not raise the bar),
+                    # and only upward.
+                    if adj.paid and adj.record_key \
+                            and is_finite_number(adj.utility_u):
+                        current = self.best_paid.get(adj.record_key)
+                        if current is None \
+                                or not is_finite_number(
+                                    current.get("u")) \
+                                or float(adj.utility_u) \
+                                > float(current["u"]):
+                            self.best_paid[adj.record_key] = {
+                                "u": float(adj.utility_u),
+                                "hotkey": adj.miner_id}
 
     def to_dict(self) -> dict:
-        return {"owners": {str(fp): str(self.owners[fp])
-                           for fp in sorted(self.owners, key=str)}}
+        out = {"owners": {str(fp): str(self.owners[fp])
+                          for fp in sorted(self.owners, key=str)}}
+        # Omitted when empty so pre-fix6 ledger hashes (owners
+        # only) are unchanged; present once a paid record exists.
+        if self.best_paid:
+            out["best_paid"] = {
+                str(k): {"u": float(self.best_paid[k]["u"]),
+                         "hotkey": str(self.best_paid[k]["hotkey"])}
+                for k in sorted(self.best_paid, key=str)}
+        return out
 
     @staticmethod
     def from_dict(data: dict | None) -> "ClaimLedger":
@@ -240,8 +344,24 @@ class ClaimLedger:
         owners = data.get("owners", {})
         if not isinstance(owners, dict):
             return ClaimLedger()
-        return ClaimLedger(owners={str(k): str(v)
-                                   for k, v in owners.items()})
+        best_paid: dict[str, dict] = {}
+        raw_best = data.get("best_paid", {})
+        if isinstance(raw_best, dict):
+            for key, entry in raw_best.items():
+                # Malformed record entries are dropped, never
+                # fatal: ownership (the anti-replay record) is
+                # unaffected; a dropped record only lowers the
+                # near-copy bar back to the baseline gate.
+                if isinstance(entry, dict) \
+                        and is_finite_number(entry.get("u")) \
+                        and float(entry["u"]) > 0 \
+                        and isinstance(entry.get("hotkey"), str):
+                    best_paid[str(key)] = {
+                        "u": float(entry["u"]),
+                        "hotkey": entry["hotkey"]}
+        return ClaimLedger(
+            owners={str(k): str(v) for k, v in owners.items()},
+            best_paid=best_paid)
 
     def save(self, path: str) -> None:
         """Persist atomically: write temp file in the same directory,
@@ -353,11 +473,12 @@ def adjudicate_claim(pkg: MechanismPackage, claim: Claim, commitment: str,
     for everyone (conservative; callers should pass the ledger).
     """
     verif = verify_claim(pkg, claim, commitment)
-    fingerprint = claim_fingerprint(
+    fingerprint = safe_claim_fingerprint(
         claim, pkg=pkg,
         executed_params=verif.executed_params or None)
-    miner_id = claim.miner_id if isinstance(claim.miner_id, str) \
-        else repr(claim.miner_id)[:128]
+    miner_id = claim.miner_id[:128] \
+        if isinstance(claim.miner_id, str) \
+        else safe_repr(claim.miner_id, 128)
 
     def adj(ok: bool, reason: str, detail: str) -> Adjudication:
         return Adjudication(ok, reason, detail, verif, fingerprint,
@@ -425,16 +546,17 @@ def adjudicate_round(pkg: MechanismPackage, claims: list[Claim],
             # breaks adjudication in an unanticipated way zeroes
             # itself with a recorded reason; it never crashes or
             # skips the rest of the round/request batch.
-            miner_id = claim.miner_id \
+            miner_id = claim.miner_id[:128] \
                 if isinstance(getattr(claim, "miner_id", None), str) \
-                else repr(getattr(claim, "miner_id", ""))[:128]
+                else safe_repr(getattr(claim, "miner_id", ""), 128)
             adj = Adjudication(
                 False, INVALID_CLAIM,
-                f"adjudication error isolated per claim: {e!r}",
+                "adjudication error isolated per claim: "
+                f"{safe_repr(e, 200)}",
                 Verification(ok=False,
                              reason="invalid claim: adjudication "
                                     "error"),
-                claim_fingerprint(claim, pkg=pkg),
+                safe_claim_fingerprint(claim, pkg=pkg),
                 miner_id=miner_id)
         if adj.ok:
             seen_this_round.add(adj.fingerprint)

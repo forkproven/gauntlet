@@ -92,8 +92,11 @@ def validate_strategy_params(attack_class: str,
     try:
         encoded = json.dumps(params, sort_keys=True,
                              separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError) as e:
-        raise ValueError(f"strategy_params not JSON-serialisable: {e}")
+    except Exception as e:  # noqa: BLE001 - RecursionError on
+        # deeply nested params, OverflowError on huge ints (fix6)
+        raise ValueError(
+            f"strategy_params not JSON-serialisable: "
+            f"{type(e).__name__}")
     if len(encoded) > MAX_STRATEGY_PARAMS_BYTES:
         raise ValueError("strategy_params exceeds "
                          f"{MAX_STRATEGY_PARAMS_BYTES} bytes")
@@ -109,7 +112,11 @@ def validate_strategy_params(attack_class: str,
         lo, hi, is_int = spec[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"strategy_params {key} must be numeric")
-        value = float(value)
+        try:
+            value = float(value)
+        except (OverflowError, ValueError):
+            raise ValueError(
+                f"strategy_params {key} outside [{lo}, {hi}]")
         if not math.isfinite(value) or not (lo <= value <= hi):
             raise ValueError(
                 f"strategy_params {key}={value} outside [{lo}, {hi}]")

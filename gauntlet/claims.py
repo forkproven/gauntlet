@@ -34,11 +34,36 @@ METRIC_KEYS = ("emission_drain_pct", "honest_loss_pct", "distortion_tv",
 REQUIRED_CLAIMED_KEYS = METRIC_KEYS + ("attack_cost", "attack_profit")
 
 
+def safe_repr(value, limit: int = 80) -> str:
+    """repr() that cannot raise on miner-controlled values.
+
+    Fix round 6: repr() of an int with >4300 digits raises
+    ValueError (int max-str-digits), and repr() of a deeply nested
+    list/dict raises RecursionError — either one escaping an error
+    message crashed the validator on a malformed reveal. Bounded,
+    total, deterministic."""
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value.bit_length() > 1024:
+        return f"<int {value.bit_length()} bits>"
+    try:
+        return repr(value)[:limit]
+    except Exception:  # noqa: BLE001 - repr of hostile nesting
+        return f"<{type(value).__name__}>"
+
+
 def is_finite_number(value) -> bool:
-    """True for int/float (not bool) with a finite value."""
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value)))
+    """True for int/float (not bool) with a finite value.
+
+    Fix round 6: float(10**400) raises OverflowError; a 401-digit
+    integer budget crashed the validator here. Huge ints are
+    simply not finite numbers for claim purposes."""
+    if not isinstance(value, (int, float)) \
+            or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
 
 
 def validate_claim_structure(claim) -> str | None:
@@ -65,13 +90,42 @@ def validate_claim_structure(claim) -> str | None:
             return f"{name} must be non-empty"
     budget = getattr(claim, "budget", None)
     if not is_finite_number(budget):
-        return f"budget must be a finite number, got {budget!r:.80}"
+        return (f"budget must be a finite number, "
+                f"got {safe_repr(budget)}")
     if not (0.0 <= float(budget) <= MAX_CLAIM_BUDGET):
         return (f"budget {float(budget)} outside "
                 f"[0, {MAX_CLAIM_BUDGET}]")
     params = getattr(claim, "strategy_params", None)
     if not isinstance(params, dict):
         return "strategy_params must be an object"
+    # Bound serialised size BEFORE commitment hashing / log
+    # rendering (fix round 6): deeply nested or giant params must
+    # zero here, not RecursionError inside canonical_json.
+    try:
+        encoded_params = json.dumps(params, sort_keys=True,
+                                    separators=(",", ":"))
+    except Exception:  # noqa: BLE001 - nesting/overflow/hostile
+        return "strategy_params not JSON-serialisable within bounds"
+    if len(encoded_params) > 4096:
+        return "strategy_params exceeds 4096 bytes serialised"
+    # Whitelisted params are flat numerics; a nested list/dict
+    # value is malformed here (fix round 6) so it zeroes as
+    # invalid_claim identically before and after round-log
+    # reconstruction, instead of commitment_mismatch on recompute.
+    for key, value in params.items():
+        if isinstance(value, dict) and set(value) == {"__nonfinite__"}:
+            continue  # round-log marker for NaN/Inf param: same
+            # invalid_strategy_params verdict on recompute (fix6)
+        if not isinstance(value, (int, float, str, bool)) \
+                and value is not None:
+            return (f"strategy_params {str(key)[:64]} must be a "
+                    "flat scalar")
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and value.bit_length() > 1024:
+            # Same invalid_claim verdict after round-log marker
+            # reconstruction (fix round 6).
+            return (f"strategy_params {str(key)[:64]} integer "
+                    "too large")
     claimed = getattr(claim, "claimed", None)
     if not isinstance(claimed, dict):
         return "claimed must be an object"
@@ -80,11 +134,11 @@ def validate_claim_structure(claim) -> str | None:
             return f"claimed missing required metric {key}"
         if not is_finite_number(claimed[key]):
             return (f"claimed {key} must be a finite number, "
-                    f"got {claimed[key]!r:.80}")
-    extra = sorted(str(k) for k in claimed
+                    f"got {safe_repr(claimed[key])}")
+    extra = sorted(str(k)[:64] for k in claimed
                    if k not in REQUIRED_CLAIMED_KEYS)
     if extra:
-        return f"claimed has unknown keys {extra}"
+        return f"claimed has unknown keys {extra[:8]}"
     return None
 
 
@@ -97,6 +151,10 @@ def _hash(text: str) -> str:
 
 
 def _commitment_safe(value, depth: int = 0):
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value.bit_length() > 1024:
+        return {"__type__": "int",
+                "repr": f"<int {value.bit_length()} bits>"}
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
@@ -104,14 +162,15 @@ def _commitment_safe(value, depth: int = 0):
             "__nonfinite__": repr(value)}
     if depth > 6:
         return {"__type__": type(value).__name__,
-                "repr": repr(value)[:128]}
+                "repr": safe_repr(value, 128)}
     if isinstance(value, dict):
         return {str(k)[:128]: _commitment_safe(v, depth + 1)
                 for k, v in list(value.items())[:64]}
     if isinstance(value, (list, tuple)):
         return [_commitment_safe(v, depth + 1)
                 for v in list(value)[:64]]
-    return {"__type__": type(value).__name__, "repr": repr(value)[:128]}
+    return {"__type__": type(value).__name__,
+            "repr": safe_repr(value, 128)}
 
 
 def derive_salt(nonce: str, miner_secret: str, round_id: str,
@@ -237,8 +296,10 @@ def verify_claim(pkg: MechanismPackage, claim: Claim,
         return Verification(ok=False, reason="commitment mismatch")
     try:
         actual_commitment = claim.commitment()
-    except ValueError as e:
-        return Verification(ok=False, reason=f"invalid claim: {e}")
+    except Exception as e:  # noqa: BLE001 - hostile claim fields
+        return Verification(
+            ok=False,
+            reason=f"invalid claim: commitment error {safe_repr(e)}")
     if actual_commitment != commitment:
         return Verification(ok=False, reason="commitment mismatch")
     if claim.mechanism != pkg.name:
@@ -249,10 +310,12 @@ def verify_claim(pkg: MechanismPackage, claim: Claim,
         metrics, info = execute_claim(pkg, claim.attack_class,
                                       claim.budget,
                                       claim.strategy_params)
-    except (ValueError, TypeError) as e:
+    except Exception as e:  # noqa: BLE001 - per-claim isolation:
+        # OverflowError (huge int param), RecursionError (nested
+        # params) and friends zero this claim, never the round.
         return Verification(
             ok=False,
-            reason=f"invalid strategy_params: {e}")
+            reason=f"invalid strategy_params: {safe_repr(e, 200)}")
     executed_params = dict(info.get("params") or {})
     worst = 0.0
     for k in REQUIRED_CLAIMED_KEYS:

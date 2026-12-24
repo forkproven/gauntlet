@@ -62,6 +62,14 @@ def _placeholder_claim(axon_hotkey: str, mechanism: str,
                  salt=salt if isinstance(salt, str) else repr(salt)[:512])
 
 
+# Reveal size bound (fix round 6): an honest claim_json is well
+# under 2 KB (params capped at 1024 bytes by the whitelist). A
+# reveal larger than this is a placeholder invalid_claim WITHOUT
+# parsing — "["*100000 previously RecursionError-crashed the
+# validator inside json.loads, outside the except tuple.
+MAX_CLAIM_JSON_BYTES = 8192
+
+
 def process_commit_batch(axons, responses, attack_class: str,
                          budget: float, commitments: dict,
                          commit_meta: dict, sequence: int, *,
@@ -75,14 +83,17 @@ def process_commit_batch(axons, responses, attack_class: str,
     claims are decided by the validator_core nonce tie-break, not
     by this axon-list order."""
     for ax, resp in zip(axons, responses or []):
-        commitment = getattr(resp, "commitment", "")
-        if not isinstance(commitment, str) or not commitment:
-            continue
-        key = commitment_key(ax.hotkey, attack_class, budget)
-        commitments[key] = commitment[:128]
-        commit_meta[key] = {"sequence": sequence, "block": block,
-                            "timestamp": timestamp}
-        sequence += 1
+        try:
+            commitment = getattr(resp, "commitment", "")
+            if not isinstance(commitment, str) or not commitment:
+                continue
+            key = commitment_key(ax.hotkey, attack_class, budget)
+            commitments[key] = commitment[:128]
+            commit_meta[key] = {"sequence": sequence, "block": block,
+                                "timestamp": timestamp}
+            sequence += 1
+        except Exception:  # noqa: BLE001 - one axon never kills
+            continue        # the batch (fix round 6)
     return sequence
 
 
@@ -100,34 +111,53 @@ def process_reveal_batch(axons, responses, attack_class: str,
     impersonating reveals become placeholder ``invalid_claim``
     rows. Nothing here raises on miner-controlled payloads."""
     for ax, resp in zip(axons, responses or []):
-        claim_json = getattr(resp, "claim_json", "")
-        if not claim_json:
-            continue
-        salt = getattr(resp, "salt", "")
-        claim = None
-        if isinstance(claim_json, str):
+        # Per-axon isolation (fix round 6): ANY failure handling
+        # one miner's reveal — RecursionError from deeply nested
+        # JSON, OverflowError from a 401-digit integer, hostile
+        # types — records that miner as placeholder invalid_claim
+        # and the batch continues. One bad miner never kills the
+        # round or the process.
+        try:
+            claim_json = getattr(resp, "claim_json", "")
+            if not claim_json:
+                continue
+            salt = getattr(resp, "salt", "")
+            claim = None
+            if isinstance(claim_json, str) \
+                    and len(claim_json) <= MAX_CLAIM_JSON_BYTES:
+                try:
+                    core = json.loads(claim_json)
+                    if isinstance(core, dict):
+                        claim = Claim(
+                            salt=salt if isinstance(salt, str)
+                            else repr(salt)[:512], **core)
+                except Exception:  # noqa: BLE001 - parse/hostile
+                    claim = None
+            # A reveal must belong to the axon hotkey that
+            # committed it; impersonation earns a recorded
+            # invalid_claim zero. Oversize/unparseable likewise.
+            if claim is None or claim.miner_id != ax.hotkey:
+                claim = _placeholder_claim(ax.hotkey, mechanism,
+                                           attack_class, budget,
+                                           round_id, salt)
+            key = commitment_key(ax.hotkey, claim.attack_class,
+                                 claim.budget)
+            claims.append(claim)
+            claim_commitments.append(commitments.get(key, ""))
+            claim_order.append(commit_meta.get(key, {
+                "sequence": 10 ** 9 + len(claims),
+                "block": block, "timestamp": timestamp}))
+        except Exception:  # noqa: BLE001
             try:
-                core = json.loads(claim_json)
-                if isinstance(core, dict):
-                    claim = Claim(
-                        salt=salt if isinstance(salt, str)
-                        else repr(salt)[:512], **core)
-            except (ValueError, TypeError, KeyError):
-                claim = None
-        # A reveal must belong to the axon hotkey that committed it;
-        # impersonation earns a recorded invalid_claim zero.
-        if claim is None or claim.miner_id != ax.hotkey:
-            claim = _placeholder_claim(ax.hotkey, mechanism,
-                                       attack_class, budget,
-                                       round_id, salt)
-        key = commitment_key(ax.hotkey, claim.attack_class,
-                             claim.budget)
-        claims.append(claim)
-        claim_commitments.append(commitments.get(key, ""))
-        claim_order.append(commit_meta.get(key, {
-            "sequence": 10 ** 9 + len(claims),
-            "block": block, "timestamp": timestamp}))
-
+                claims.append(_placeholder_claim(
+                    ax.hotkey, mechanism, attack_class, budget,
+                    round_id, getattr(resp, "salt", "")))
+                claim_commitments.append("")
+                claim_order.append({
+                    "sequence": 10 ** 9 + len(claims),
+                    "block": block, "timestamp": timestamp})
+            except Exception:  # noqa: BLE001 - axon itself hostile;
+                continue        # skip it, never crash the batch
 
 class PersistenceError(RuntimeError):
     """Ledger/round-log persistence failed: the round must NOT pay.
@@ -138,6 +168,48 @@ class PersistenceError(RuntimeError):
     fingerprint-ownership record vanished on restart. Persistence
     is now fail-closed: any failure before set_weights aborts the
     round and stops the process with a critical error."""
+
+
+class RateLimitedNotSent(RuntimeError):
+    """set_weights provably never sent: chain weights rate limit.
+
+    Fix round 6: the SDK's own set_weights checks
+    blocks_since_last_update(netuid, uid) > weights_rate_limit
+    (netuid) before attempting and silently returns
+    success=False with NO attempt when rate-limited — previously
+    indistinguishable here from an unknown failure, so the
+    validator SystemExit(4)-ed and startup refused until manual
+    acknowledgement for a round that provably never paid. The
+    live path now pre-checks with the same SDK methods; only the
+    pre-check path raises this. A success=False AFTER the
+    pre-check passed remains unknown and keeps SystemExit(4).
+    Carries the measured state dict for the receipt."""
+
+    def __init__(self, state: dict):
+        super().__init__(
+            "weights rate limit: blocks_since_last_update="
+            f"{state.get('blocks_since_last_update')} <= "
+            f"weights_rate_limit={state.get('weights_rate_limit')}; "
+            "set_weights not attempted, nothing sent")
+        self.state = state
+
+
+def weights_rate_limit_state(subtensor, netuid: int, uid: int):
+    """Measured rate-limit state via the SDK's own methods, or
+    None when it cannot be read (RPC failure / unknown uid) —
+    callers then fall back to the unknown-outcome path, never
+    assume rate-limited. Attempt condition mirrors the SDK:
+    blocks_since_last_update > weights_rate_limit."""
+    try:
+        bslu = subtensor.blocks_since_last_update(netuid, uid)
+        wrl = subtensor.weights_rate_limit(netuid)
+    except Exception:  # noqa: BLE001 - RPC read failure
+        return None
+    if bslu is None or wrl is None:
+        return None
+    return {"blocks_since_last_update": int(bslu),
+            "weights_rate_limit": int(wrl),
+            "rate_limited": int(bslu) <= int(wrl)}
 
 
 def atomic_write_json(path: str, obj) -> None:
@@ -310,7 +382,7 @@ def reconcile_startup(ledger: ClaimLedger, ledger_path: str,
                 "ledger_after_hash in content order; refusing "
                 "to start")
     if not logs:
-        if not ledger.owners:
+        if not ledger.owners and not ledger.best_paid:
             return {"reconcile": "no_round_logs_fresh_install",
                     "ledger_owners": 0,
                     "warning": None}
@@ -388,16 +460,23 @@ def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
     set_weights is NEVER called. A failure in (3)/(4) propagates:
     log+ledger are already consistent, and startup reconciliation
     detects the missing receipt instead of paying blind."""
-    log_path = None
-    if log_dir:
-        log_path = os.path.join(os.path.abspath(log_dir),
-                                f"{round_id}.json")
-        try:
-            atomic_write_json(log_path, result.log)
-        except (OSError, ValueError) as e:
-            raise PersistenceError(
-                f"round log write failed ({e}); weights NOT set") \
-                from e
+    # Fail-closed on missing log dir (fix round 6): --log-dir ""
+    # previously skipped the round log AND receipt entirely and
+    # still paid — payment with no recomputable record. No log
+    # dir, no weights.
+    if not log_dir:
+        raise PersistenceError(
+            "no log dir configured; weights NOT set — a paid round "
+            "without a recomputable round log is not allowed "
+            "(pass --log-dir)")
+    log_path = os.path.join(os.path.abspath(log_dir),
+                            f"{round_id}.json")
+    try:
+        atomic_write_json(log_path, result.log)
+    except (OSError, ValueError) as e:
+        raise PersistenceError(
+            f"round log write failed ({e}); weights NOT set") \
+            from e
     ledger.absorb(result.adjudications, only_paid=True)
     try:
         ledger.save(ledger_path)
@@ -411,16 +490,40 @@ def finalize_round(result, ledger: ClaimLedger, ledger_path: str,
         raise PersistenceError(
             "persisted ledger does not match round log "
             "ledger_after_hash; weights NOT set")
-    receipt = set_weights_fn(result.weights)
-    if log_path:
+    try:
+        receipt = set_weights_fn(result.weights)
+    except RateLimitedNotSent as e:
+        # Provably not sent (SDK pre-check). Record a receipt so
+        # startup reconciliation stays clean, complete the round
+        # WITHOUT killing the process. Ownership/best-paid record
+        # deliberately STAY recorded (ledger already persisted):
+        # the claim is revealed, so cancelling ownership would
+        # let a copycat steal the fingerprint during the
+        # rate-limit window; the originator keeps its rights and
+        # is paid on resubmission next round (record-holder
+        # exemption), while this round's weights simply never
+        # landed and previous on-chain weights stand.
         atomic_write_json(
             log_path[:-len(".json")] + ".weights.json",
             {"round_id": round_id,
+             "status": "rate_limited_not_sent",
              "ledger_after_hash": result.log["ledger_after_hash"],
              "weights": result.weights,
-             "set_weights_response": repr(receipt)[:512]})
+             "rate_limit_state": e.state,
+             "ownership_recorded": True})
+        return {"log_path": log_path, "ledger_path": ledger_path,
+                "weights_set": False,
+                "status": "rate_limited_not_sent",
+                "rate_limit_state": e.state}
+    atomic_write_json(
+        log_path[:-len(".json")] + ".weights.json",
+        {"round_id": round_id,
+         "status": "set",
+         "ledger_after_hash": result.log["ledger_after_hash"],
+         "weights": result.weights,
+         "set_weights_response": repr(receipt)[:512]})
     return {"log_path": log_path, "ledger_path": ledger_path,
-            "weights_set": True}
+            "weights_set": True, "status": "set"}
 
 
 def mock_round(mechanism: str) -> None:
@@ -443,6 +546,10 @@ def mock_round(mechanism: str) -> None:
 
 
 def live(args) -> None:
+    if not args.log_dir:
+        raise SystemExit(
+            "--log-dir must be non-empty: paid rounds without a "
+            "recomputable round log are refused (fix round 6)")
     import bittensor as bt
     from gauntlet.netfix import maybe_apply_from_env
     maybe_apply_from_env()
@@ -485,7 +592,7 @@ def live(args) -> None:
     # (empty) ledger and reset fingerprint ownership (fix round 4),
     # and realpath collapses symlink aliases of the same physical
     # ledger/log dir onto one lock and one history (fix round 5).
-    log_dir = os.path.realpath(args.log_dir) if args.log_dir else ""
+    log_dir = os.path.realpath(args.log_dir)
     ledger_path = os.path.realpath(
         args.ledger_path
         or os.path.join(log_dir or ".", "claim-ledger.json"))
@@ -625,6 +732,21 @@ def live(args) -> None:
                 def _set_weights(_weights, _uids=uids, _w=w):
                     if not _uids:
                         return "no payable uids; nothing set"
+                    # Rate-limit pre-check with the SDK's own
+                    # methods (fix round 6): if rate-limited, the
+                    # SDK would not attempt the extrinsic at all,
+                    # so this is provably not-sent — complete the
+                    # round with a rate_limited_not_sent receipt
+                    # instead of SystemExit(4) + manual ack.
+                    own_uid = (metagraph.hotkeys.index(
+                        wallet.hotkey.ss58_address)
+                        if wallet.hotkey.ss58_address
+                        in metagraph.hotkeys else None)
+                    if own_uid is not None:
+                        state = weights_rate_limit_state(
+                            subtensor, args.netuid, own_uid)
+                        if state is not None and state["rate_limited"]:
+                            raise RateLimitedNotSent(state)
                     resp = subtensor.set_weights(
                         wallet=wallet, netuid=args.netuid,
                         uids=_uids, weights=_w,
@@ -644,8 +766,23 @@ def live(args) -> None:
                 # persistence failure stops the process BEFORE any
                 # weight is set; it never prints-and-pays.
                 try:
-                    finalize_round(result, ledger, ledger_path,
-                                   log_dir, round_id, _set_weights)
+                    outcome = finalize_round(
+                        result, ledger, ledger_path,
+                        log_dir, round_id, _set_weights)
+                    if outcome.get("status") == \
+                            "rate_limited_not_sent":
+                        print(json.dumps({
+                            "round": round_id,
+                            "status": "rate_limited_not_sent",
+                            "rate_limit_state":
+                                outcome["rate_limit_state"],
+                            "weights_set": False,
+                            "ownership_recorded": True,
+                            "action": "round complete; previous "
+                                      "on-chain weights stand; "
+                                      "resubmission next round "
+                                      "pays the originator",
+                        }), flush=True)
                 except PersistenceError as e:
                     print(json.dumps({
                         "round": round_id,

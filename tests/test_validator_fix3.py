@@ -121,16 +121,20 @@ def test_c_fingerprint_excludes_budget_and_claimed():
 
 
 def test_c_near_copy_different_executed_params_paid_disclosed():
-    # Boundary, asserted as disclosed: work 0.1499 executes genuinely
-    # different params, so it is near-duplicate tuning, not an exact
-    # copy. README states this; no universal copy-zero claim.
+    # SUPERSEDED by fix round 6: this boundary (work 0.1499 paid
+    # as disclosed tuning) was the near-copy jitter hole consult
+    # Claude quantified. A different hotkey whose measured U does
+    # not beat the best paid U by >=1% now zeroes as
+    # near_copy_below_record; >=1% measured improvement still
+    # pays (tests/test_validator_fix6.py).
     ledger = _owned_ledger()
     cp = _copy_claim(params={"n_bots": 2, "work_per_bot": 0.1499})
     result = _score([cp], ["hotkeyB"],
                     ledger=ClaimLedger.from_dict(ledger.to_dict()),
                     round_id="r2")
-    assert result.adjudications[0].reason == "valid"
-    assert result.weights["hotkeyB"] == 1.0
+    assert result.adjudications[0].reason == \
+        "near_copy_below_record"
+    assert result.weights["hotkeyB"] == 0.0
 
 
 def test_c_same_miner_paid_rounds_1_2_3():

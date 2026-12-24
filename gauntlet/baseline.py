@@ -69,7 +69,7 @@ import math
 import hashlib
 from dataclasses import dataclass
 
-from .claims import canonical_json, execute_claim
+from .claims import canonical_json, execute_claim, is_finite_number
 from .grading import STANDARD_BUDGETS
 from .attacks import ATTACK_CLASSES
 from .mechanisms import MechanismPackage
@@ -275,9 +275,9 @@ def baseline_utility(table: dict[tuple[str, float], BaselineEntry],
     zero). Empty table: 0.0.
     """
     if not isinstance(attack_class, str) \
-            or isinstance(budget, bool) \
-            or not isinstance(budget, (int, float)) \
-            or budget != budget or budget in (float("inf"), float("-inf")):
+            or not is_finite_number(budget):
+        # Fix round 6: a 401-digit int budget passed the old
+        # NaN/inf guard and OverflowError-crashed float(budget).
         # Malformed claim: conservative class-maximum fallback below
         # cannot key on it; use the table maximum (never zero floor).
         return max((e.utility for e in table.values()), default=0.0)

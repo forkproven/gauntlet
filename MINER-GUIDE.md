@@ -36,10 +36,14 @@ parameter search inside a known space, measured as margin over the
 grid. It is **not** novel-attack discovery and is not claimed as
 such; e.g. the known profitable combination naive-v1 sybil budget
 50 `{n_bots: 2, work_per_bot: 0.15}` (U=1.475652 vs floor
-1.258152) is paid parameter search. Near-copies executing
-genuinely different parameters (work 0.15 -> 0.1499) likewise
-remain payable tuning under novelty decay/family cap; exact
-executed-parameter copies are duplicate/replay zero.
+1.258152) is paid parameter search. Near-copy jitter is gated by
+measured improvement (fix round 6): `compute_units` is excluded
+from the attack fingerprint (10 -> 10.000001 is the same attack),
+and a different hotkey is paid for the same mechanism+class only
+if its measured U beats the best previously paid U by at least
+1%. Jitter that genuinely raises U by >=1% remains payable —
+that is a measured improvement. Exact executed-parameter copies
+are duplicate/replay zero.
 
 Set your parameters per class with `GAUNTLET_STRATEGY_PARAMS_JSON`
 (your env wins over any validator suggestion):
@@ -100,10 +104,9 @@ Optional env:
 - `GAUNTLET_REVEAL_ALLOWLIST` — extra validator hotkeys allowed to
   fetch your reveals, comma-separated. By default reveals are
   served only to subnet validator-permit holders + owner UID 0
-  (refreshed from the metagraph every minute). **While validator1's
-  permit is still pending verification (epoch block 8,729,480),
-  set `GAUNTLET_REVEAL_ALLOWLIST=<validator1_hotkey>`** or your
-  miner will refuse its reveal requests and earn zero.
+  (refreshed from the metagraph every minute). Validator1's permit verified active 24 Dec (block 8,729,485),
+  so the default permit-holder path serves it; the allowlist
+  remains available for extra validators.
 - `GAUNTLET_VIA_PROXY=1` — only if your egress is an HTTP proxy
   (see README testnet deployment note).
 

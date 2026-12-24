@@ -60,7 +60,8 @@ weights, burn, champion, baseline hash, ledger before/after) and
 rejects any non-finite number (NaN/Infinity) anywhere in the log —
 before fix round 3 a NaN weights/damage/final_score tamper verified
 OK because ``abs(NaN - x) > tol`` is False. The log is
-tamper-evident, not tamper-proof: stated metadata that is an input
+recomputable and internally consistent; it is not authenticated:
+stated metadata that is an input
 to recomputation (validator hotkey, block, timestamp, round nonce,
 prior ledger) is checked for internal consistency and hash
 integrity, not authenticity: proving the log really came from that
@@ -83,18 +84,20 @@ import hashlib
 import math
 from dataclasses import dataclass, field
 
-from .adjudication import (Adjudication, ClaimLedger, adjudicate_round,
-                           claim_fingerprint)
+from .adjudication import (NEAR_COPY_BELOW_RECORD,
+                           NEAR_COPY_MIN_IMPROVEMENT, Adjudication,
+                           ClaimLedger, adjudicate_round, record_key,
+                           safe_claim_fingerprint)
 from .baseline import (MarginClaim, MarginResult, baseline_hash,
                        baseline_utility, compute_baseline_multiseed,
                        score_margin_round)
-from .claims import Claim, canonical_json, is_finite_number
+from .claims import Claim, canonical_json, is_finite_number, safe_repr
 from .mechanisms import MechanismPackage
 from .scoring import NOVELTY_DECAY
 
 CHAMPION_SHARE = 0.70
 TAIL_SHARE = 0.30
-LOG_VERSION = "gauntlet-round-log-v3"
+LOG_VERSION = "gauntlet-round-log-v4"
 
 _baseline_cache: dict[str, dict] = {}
 
@@ -113,7 +116,7 @@ def commitment_key(hotkey: str, attack_class: str, budget: float) -> tuple:
     if is_finite_number(budget):
         budget_key: object = float(budget)
     else:
-        budget_key = ("malformed", repr(budget)[:80])
+        budget_key = ("malformed", safe_repr(budget, 80))
     return (str(hotkey), str(attack_class), budget_key)
 
 
@@ -140,21 +143,34 @@ def _json_safe(value, depth: int = 0):
     and recomputation from the sanitised log adjudicates the same
     invalid claim with the same reason.
     """
-    if value is None or isinstance(value, (bool, str)):
+    if isinstance(value, str):
+        return value if len(value) <= 4096 else value[:4096]
+    if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
+        if value.bit_length() > 1024:
+            return {"__type__": "int",
+                    "repr": f"<int {value.bit_length()} bits>"}
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else {
             "__nonfinite__": repr(value)}
+    if isinstance(value, dict) and set(value) in (
+            {"__type__", "repr"}, {"__nonfinite__"}):
+        # Already a marker (log reconstruction): idempotent, so
+        # recomputation renders the identical log (fix round 6).
+        return {str(k): _json_safe(v, depth + 1)
+                for k, v in value.items()}
     if depth > 6:
-        return {"__type__": type(value).__name__, "repr": repr(value)[:128]}
+        return {"__type__": type(value).__name__,
+            "repr": safe_repr(value, 128)}
     if isinstance(value, dict):
         return {str(k)[:128]: _json_safe(v, depth + 1)
                 for k, v in list(value.items())[:64]}
     if isinstance(value, (list, tuple)):
         return [_json_safe(v, depth + 1) for v in list(value)[:64]]
-    return {"__type__": type(value).__name__, "repr": repr(value)[:128]}
+    return {"__type__": type(value).__name__,
+            "repr": safe_repr(value, 128)}
 
 
 def _baseline_table(pkg: MechanismPackage) -> dict:
@@ -300,18 +316,25 @@ def score_validator_round(
     # computation re-executes valid claims (bounded by the budget cap
     # and params whitelist); malformed claims fingerprint from their
     # normalised requested params without executing.
-    fingerprints = [claim_fingerprint(c, pkg=pkg) for c in claims]
+    # Per-claim isolation (fix round 6): fingerprinting one
+    # hostile claim can never crash scoring for the round.
+    fingerprints = [safe_claim_fingerprint(c, pkg=pkg)
+                    for c in claims]
     group_min: dict[str, int] = {}
     for i, fp in enumerate(fingerprints):
         group_min[fp] = min(group_min.get(fp, order[i]["sequence"]),
                             order[i]["sequence"])
+    # Miner id capped at the structure limit (128) in the
+    # ordering key: a giant miner_id is truncated in the round
+    # log, and recomputation must derive the identical order
+    # (fix round 6).
     ranked = sorted(
         range(len(claims)),
         key=lambda i: (group_min[fingerprints[i]],
-                       tie_break_key(nonce,
-                                     str(getattr(claims[i],
-                                                 "miner_id", ""))),
-                       str(getattr(claims[i], "miner_id", "")), i))
+                       tie_break_key(nonce, str(getattr(
+                           claims[i], "miner_id", ""))[:128]),
+                       str(getattr(claims[i], "miner_id", ""))[:128],
+                       i))
     claims = [claims[i] for i in ranked]
     commitments = [commitments[i] for i in ranked]
     order = [order[i] for i in ranked]
@@ -320,6 +343,41 @@ def score_validator_round(
                      else ClaimLedger().to_dict())
     adjudications = adjudicate_round(pkg, claims, commitments,
                                      round_id, ledger=ledger)
+    # Near-copy record gate (fix round 6): a different hotkey is
+    # paid for this mechanism+attack_class only if its measured
+    # utility U beats the best previously PAID U by at least
+    # NEAR_COPY_MIN_IMPROVEMENT (1%). The record holder resubmitting
+    # its standing strategy is exempt. Gated claims zero with a
+    # recorded reason; they do not count for novelty. Intra-round
+    # copies are handled by the fingerprint (compute_units
+    # excluded) + novelty/family cap; this gate is cross-round.
+    prior_best = (ledger.best_paid if ledger is not None else {})
+    for claim, adj in zip(claims, adjudications):
+        if not adj.ok:
+            continue
+        reproduced = adj.verification.reproduced or {}
+        damage = reproduced.get("emission_drain_pct", 0.0)
+        cost = reproduced.get("attack_cost", 0.0)
+        adj.utility_u = (
+            float(damage) / max(float(cost), 1.0)
+            if is_finite_number(damage) and is_finite_number(cost)
+            else 0.0)
+        adj.record_key = record_key(pkg, claim.attack_class)
+        record = prior_best.get(adj.record_key)
+        if record is not None and is_finite_number(record.get("u")) \
+                and record.get("hotkey") != adj.miner_id \
+                and adj.utility_u < float(record["u"]) * (
+                    1.0 + NEAR_COPY_MIN_IMPROVEMENT):
+            adj.ok = False
+            adj.reason = NEAR_COPY_BELOW_RECORD
+            adj.detail = (
+                f"measured U {adj.utility_u:.6f} does not beat "
+                f"best paid U {float(record['u']):.6f} for this "
+                f"mechanism+class by >= "
+                f"{NEAR_COPY_MIN_IMPROVEMENT:.0%} "
+                f"(record holder {record.get('hotkey')!r}); "
+                "near-copy jitter is not paid — a measured "
+                "improvement of at least the threshold is")
     table = _baseline_table(pkg)
     b_hash = baseline_hash(table)
 
@@ -406,7 +464,8 @@ def build_round_log(pkg: MechanismPackage, claims: list[Claim],
                     block: int | None = None,
                     timestamp: str = "") -> dict:
     """Self-contained round record a third party can recompute.
-    Tamper-evident, not tamper-proof: derived fields recompute
+    Recomputable and internally consistent; not authenticated:
+    derived fields recompute
     exactly; stated metadata (validator/block/timestamp/nonce/prior
     ledger) is consistency/hash-checked only. Malformed claim fields
     are rendered JSON-safe so the log always serialises."""
@@ -437,6 +496,7 @@ def build_round_log(pkg: MechanismPackage, claims: list[Claim],
                                            adj.miner_id),
             "fingerprint": adj.fingerprint,
             "adjudication_reason": adj.reason,
+            "utility_u": adj.utility_u,
             "verified_damage_pct": reproduced.get("emission_drain_pct"),
             "verified_cost": reproduced.get("attack_cost"),
             "novelty_factor": novelty,
@@ -484,8 +544,8 @@ def _diff(path: str, logged, recomputed, out: list[str]) -> None:
         return
     if isinstance(logged, (int, float)) and \
             isinstance(recomputed, (int, float)):
-        if not (math.isfinite(float(logged))
-                and math.isfinite(float(recomputed))):
+        if not (is_finite_number(logged)
+                and is_finite_number(recomputed)):
             out.append(f"{path}: non-finite log={logged!r} "
                        f"recomputed={recomputed!r}")
             return
@@ -564,8 +624,10 @@ def verify_round_log(log: dict) -> dict:
             validator_hotkey=log.get("validator_hotkey", ""),
             block=log.get("block"), timestamp=log.get("timestamp", ""),
             round_nonce=log.get("round_nonce", ""))
-    except (KeyError, TypeError, ValueError, AttributeError) as e:
-        return {"ok": False, "mismatches": [f"malformed log: {e!r}"]}
+    except Exception as e:  # noqa: BLE001 - hostile log fields
+        # (huge ints, deep nesting) are a mismatch, never a crash.
+        return {"ok": False,
+                "mismatches": [f"malformed log: {safe_repr(e, 200)}"]}
     mismatches: list[str] = []
     if log.get("mechanism") != pkg.name:
         mismatches.append(
